@@ -134,6 +134,25 @@ impl AurClient {
         Ok(resp.results)
     }
 
+    pub fn search_descriptions(&self, term: &str) -> Result<Vec<AurPackage>, AurError> {
+        let resp: RpcResponse = self
+            .http
+            .get(format!("{}/rpc/", self.base_url))
+            .query(&[
+                ("v", "5"),
+                ("type", "search"),
+                ("by", "name-desc"),
+                ("arg", term),
+            ])
+            .send()?
+            .error_for_status()?
+            .json()?;
+        if resp.kind == "error" {
+            return Err(AurError::Rpc(resp.error.unwrap_or_default()));
+        }
+        Ok(resp.results)
+    }
+
     /// AUR git clone URL for a package previously seen by this client.
     /// Split packages clone by their PackageBase, not the package name.
     pub fn clone_url_for(&self, pkg_name: &str) -> Option<String> {

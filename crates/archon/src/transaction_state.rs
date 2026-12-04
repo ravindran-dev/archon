@@ -170,6 +170,13 @@ pub struct Store {
     _lock: Option<File>,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct RecordRevision {
+    inode: u64,
+    modified: SystemTime,
+    len: u64,
+}
+
 impl Store {
     #[cfg(test)]
     pub(crate) fn for_test(path: &Path) -> Result<Self> {
@@ -180,8 +187,12 @@ impl Store {
         Self::from_directory(File::open(path)?, true)
     }
     pub fn open(path: &Path, exclusive: bool) -> Result<Self> {
-        let directory = secure_directory(path)?;
+        let directory = secure_directory(path, true)?;
         Self::from_directory(directory, exclusive)
+    }
+
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::from_directory(secure_directory(path, false)?, false)
     }
 
     fn from_directory(directory: File, exclusive: bool) -> Result<Self> {
@@ -258,6 +269,31 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<Record> {
         validate_id(id)?;
         let file = self.open_file(&format!("{id}.json"), libc::O_RDONLY)?;
+        Self::read_record(file, id)
+    }
+
+    pub fn load_changed(
+        &self,
+        id: &str,
+        seen: &mut Option<RecordRevision>,
+    ) -> Result<Option<Record>> {
+        validate_id(id)?;
+        let file = self.open_file(&format!("{id}.json"), libc::O_RDONLY)?;
+        let meta = file.metadata()?;
+        let revision = RecordRevision {
+            inode: meta.ino(),
+            modified: meta.modified()?,
+            len: meta.len(),
+        };
+        if seen.as_ref() == Some(&revision) {
+            return Ok(None);
+        }
+        let record = Self::read_record(file, id)?;
+        *seen = Some(revision);
+        Ok(Some(record))
+    }
+
+    fn read_record(file: File, id: &str) -> Result<Record> {
         let mut bytes = Vec::new();
         file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
         ensure!(
@@ -309,7 +345,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn secure_directory(path: &Path) -> Result<File> {
+fn secure_directory(path: &Path, create: bool) -> Result<File> {
     ensure!(path.is_absolute(), "state directory must be absolute");
     let mut directory = File::open("/")?;
     for component in path.components() {
@@ -328,7 +364,7 @@ fn secure_directory(path: &Path) -> Result<File> {
             "unsafe transaction state parent"
         );
         let name = CString::new(name.as_encoded_bytes())?;
-        if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        if create && unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(error.into());
@@ -391,6 +427,40 @@ mod tests {
         .unwrap();
         assert!(store.load(&record.id).is_err());
         assert!(store.list().is_err());
+    }
+
+    #[test]
+    fn watcher_reads_atomic_updates_without_taking_the_workflow_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::for_test(dir.path()).unwrap();
+        let reader = Store::from_directory(File::open(dir.path()).unwrap(), false).unwrap();
+        let mut record = record();
+        writer.save(&record).unwrap();
+        let mut revision = None;
+        assert_eq!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Planned
+        );
+        assert!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .is_none()
+        );
+        record.set_status(Status::Downloading);
+        writer.save(&record).unwrap();
+        assert_eq!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Downloading
+        );
     }
 
     #[test]

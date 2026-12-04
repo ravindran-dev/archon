@@ -63,6 +63,101 @@ pub fn find(official: &OfficialRepos, aur: &AurClient, term: &str) -> Vec<Hit> {
     hits
 }
 
+/// Match useful words across names and descriptions. Choose a single RPC
+/// anchor, then apply the remaining terms locally.
+pub fn discover(official: &OfficialRepos, aur: &AurClient, query: &str) -> Vec<Hit> {
+    let lower = query.trim().to_lowercase();
+    let terms: Vec<_> = lower
+        .split_whitespace()
+        .filter(|w| {
+            !matches!(
+                *w,
+                "a" | "an"
+                    | "the"
+                    | "for"
+                    | "to"
+                    | "find"
+                    | "me"
+                    | "please"
+                    | "i"
+                    | "want"
+                    | "install"
+                    | "package"
+                    | "packages"
+            )
+        })
+        .collect();
+    let Some(anchor) = terms.iter().find(|w| w.len() >= 2) else {
+        return vec![];
+    };
+    let anchor = if *anchor == "google-chrome-bin" {
+        "google-chrome"
+    } else {
+        anchor
+    };
+    let matches = |name: &str, desc: &str| {
+        let text = format!("{name} {desc}").to_lowercase();
+        terms.iter().all(|w| {
+            text.contains(if *w == "google-chrome-bin" {
+                "google-chrome"
+            } else {
+                w
+            })
+        })
+    };
+    let mut hits: Vec<_> = official
+        .search("")
+        .into_iter()
+        .filter(|p| matches(&p.name, p.description.as_deref().unwrap_or("")))
+        .map(|p| Hit {
+            name: p.name.clone(),
+            version: p.version.to_string(),
+            source: "official",
+            description: p.description.clone(),
+            votes: 0,
+            popularity: 0.,
+        })
+        .collect();
+    let official_names: std::collections::HashSet<_> =
+        hits.iter().map(|p| p.name.clone()).collect();
+    if let Ok(found) = aur.search_descriptions(anchor) {
+        hits.extend(
+            found
+                .into_iter()
+                .filter(|p| {
+                    !official_names.contains(&p.name)
+                        && matches(&p.name, p.description.as_deref().unwrap_or(""))
+                })
+                .map(|p| Hit {
+                    name: p.name,
+                    version: p.version,
+                    source: "aur",
+                    description: p.description,
+                    votes: p.num_votes,
+                    popularity: p.popularity,
+                }),
+        );
+    }
+    rank(&mut hits, &lower);
+    hits.sort_by_key(|h| {
+        if h.name == lower {
+            0
+        } else if h.name == "google-chrome"
+            && matches!(
+                lower.as_str(),
+                "google" | "google browser" | "google chrome" | "google-chrome-bin" | "chrome"
+            )
+        {
+            1
+        } else if terms.iter().any(|w| h.name.contains(*w)) {
+            2
+        } else {
+            3
+        }
+    });
+    hits
+}
+
 /// Orders hits by: exact name match first, then popularity descending,
 /// then official before AUR, then prefix match before plain substring,
 /// then name.

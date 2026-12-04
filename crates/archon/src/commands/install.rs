@@ -186,7 +186,14 @@ fn run_foreign_distro(
             backend.name()
         ))
     );
-    run_native_tool(backend.as_ref(), &argv, dry_run)
+    run_native_tool(
+        distro,
+        backend.as_ref(),
+        &argv,
+        dry_run,
+        "Install Pipeline",
+        packages,
+    )
 }
 
 /// Prints and (unless `dry_run`) executes a native package manager's argv,
@@ -194,9 +201,12 @@ fn run_foreign_distro(
 /// notably does not: it installs into the *invoking user's* profile, and
 /// sudo would silently redirect the install into root's profile instead.
 pub(crate) fn run_native_tool(
+    distro: &Distro,
     backend: &dyn archon_distro::Backend,
     argv: &[String],
     dry_run: bool,
+    title: &str,
+    packages: &[String],
 ) -> Result<()> {
     let display = if backend.needs_root() {
         format!("sudo {}", argv.join(" "))
@@ -216,7 +226,18 @@ pub(crate) fn run_native_tool(
         c.args(&argv[1..]);
         c
     };
-    let status = cmd.status().with_context(|| {
+    let result = if *distro == Distro::Fedora && crate::tui::check_terminal("archon --help").is_ok()
+    {
+        crate::tui::pacman::run_pipeline(
+            &mut cmd,
+            distro,
+            title,
+            &ui::terminal_text(&packages.join(", ")),
+        )
+    } else {
+        cmd.status().map_err(anyhow::Error::from)
+    };
+    let status = result.with_context(|| {
         format!(
             "failed to execute {} (is it installed and in PATH?)",
             backend.name()
@@ -228,15 +249,34 @@ pub(crate) fn run_native_tool(
     Ok(())
 }
 
-pub fn run(
-    packages: &[String],
-    dry_run: bool,
-    yes: bool,
-    report: bool,
-    refresh: bool,
-) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Install,
+    Preview,
+    Tree,
+}
+
+pub fn run(packages: &[String], mode: Mode, yes: bool, report: bool, refresh: bool) -> Result<()> {
+    let canonical;
+    let packages =
+        if Distro::detect().is_arch() && packages.iter().any(|p| p == "google-chrome-bin") {
+            println!("Using AUR package google-chrome for google-chrome-bin.");
+            canonical = packages
+                .iter()
+                .map(|p| {
+                    if p == "google-chrome-bin" {
+                        "google-chrome".into()
+                    } else {
+                        p.clone()
+                    }
+                })
+                .collect::<Vec<_>>();
+            &canonical
+        } else {
+            packages
+        };
     validate_package_names(packages)?;
-    if refresh && !dry_run && Distro::detect().is_arch() {
+    if refresh && mode == Mode::Install && Distro::detect().is_arch() {
         if report {
             require_monitoring_privileges()?;
         }
@@ -251,7 +291,7 @@ pub fn run(
     }
     run_with_history(
         packages,
-        dry_run,
+        mode,
         yes,
         report,
         refresh,
@@ -261,15 +301,20 @@ pub fn run(
 
 fn run_with_history(
     packages: &[String],
-    dry_run: bool,
+    mode: Mode,
     yes: bool,
     report: bool,
     refresh: bool,
     correction_history: &std::collections::HashMap<usize, Vec<String>>,
 ) -> Result<()> {
     validate_package_names(packages)?;
+    let dry_run = mode != Mode::Install;
     let distro = Distro::detect();
     if !distro.is_arch() {
+        anyhow::ensure!(
+            mode != Mode::Tree,
+            "The resolved dependency tree is available on Arch; run `archon plan` without --tree on this distro"
+        );
         if refresh {
             bail!(
                 "install --refresh is Arch-specific; use `archon upgrade` to update this distribution"
@@ -341,7 +386,7 @@ fn run_with_history(
                     }
                     return run_with_history(
                         &new_packages,
-                        dry_run,
+                        mode,
                         yes,
                         report,
                         refresh,
@@ -368,7 +413,26 @@ fn run_with_history(
     }
     spinner.success(format!("resolved {} package(s)", plan.package_count()));
 
-    ui::print_plan(&plan, local_db.as_ref());
+    if crate::telemetry::enabled() {
+        crate::telemetry::send(crate::telemetry::Event::Plan {
+            official: plan.official.len(),
+            aur: plan.aur.len(),
+        });
+        if let Some(pkg) = plan
+            .aur
+            .iter()
+            .chain(&plan.official)
+            .find(|p| packages.contains(&p.meta.name))
+        {
+            crate::telemetry::package(&pkg.meta);
+        }
+        crate::telemetry::stage("Review install plan");
+    }
+    if mode == Mode::Tree {
+        ui::print_tree(&plan, local_db.as_ref());
+    } else {
+        ui::print_plan(&plan, local_db.as_ref());
+    }
 
     if dry_run {
         if refresh {
@@ -655,6 +719,10 @@ fn install_official(pkgs: &[PlannedPackage], local: Option<&archon_repo::LocalDb
         "{}",
         color::dim(&format!("pacman -S --needed {}", names.join(" ")))
     );
+    if let Some(p) = pkgs.iter().find(|p| p.meta.name == names[0]) {
+        crate::telemetry::package(&p.meta);
+    }
+    crate::telemetry::stage("Native package transaction");
     let status = Command::new("sudo")
         .arg("pacman")
         .arg("-S")
@@ -817,6 +885,11 @@ pub(crate) fn build_in_sandbox(
         };
         let label = format!("{action} {pkg_name}");
         let spinner = Spinner::build(&label, if stage == BuildStage::Fetch { 0 } else { 1 });
+        let _transfer = if stage == BuildStage::Fetch {
+            crate::telemetry::FetchMonitor::start(pkg_dir)
+        } else {
+            None
+        };
         let child = runner
             .spawn_stage(stage)
             .with_context(|| format!("failed to start {stage:?} stage for {pkg_name}"))?;
@@ -858,6 +931,7 @@ fn build_aur_packages_with_installer(
     println!();
     for group in aur_build_groups(pkgs) {
         let pkg = group[0];
+        crate::telemetry::package(&pkg.meta);
         let dest = clone_if_needed(aur, pkg, &build_root, None)?;
         let _package_lock = crate::build_lock::BuildLock::acquire(&dest)?;
         let runner = SandboxRunner::new(&dest).capture_output(true);
@@ -868,6 +942,7 @@ fn build_aur_packages_with_installer(
             color::cyan("→"),
             color::bold(&pkg.meta.name)
         );
+        crate::telemetry::stage("Install built archive");
         installer.install(&files)?;
     }
     println!("\nInstalled {} AUR package(s).", pkgs.len());
@@ -977,6 +1052,7 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
 
     for group in aur_build_groups(pkgs) {
         let pkg = group[0];
+        crate::telemetry::package(&pkg.meta);
         let dest = clone_if_needed(aur, pkg, &build_root, Some(&privileges))?;
         let _package_lock = crate::build_lock::BuildLock::acquire(&dest)?;
         let report = run_monitored_build(
@@ -1008,6 +1084,7 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        crate::telemetry::stage("Install signed archive");
         RootInstaller.install(&pkg_files)?;
     }
 
@@ -1104,6 +1181,11 @@ pub(crate) fn run_monitored_build(
         };
         let label = format!("{action} {pkg_name}");
         let spinner = Spinner::build(&label, if stage == BuildStage::Fetch { 0 } else { 1 });
+        let _transfer = if stage == BuildStage::Fetch {
+            crate::telemetry::FetchMonitor::start(dest)
+        } else {
+            None
+        };
         let child = runner
             .spawn_stage(stage)
             .with_context(|| format!("failed to start {stage:?} stage for {pkg_name}"))?;

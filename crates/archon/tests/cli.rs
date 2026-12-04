@@ -228,6 +228,68 @@ fn plan_is_equivalent_to_install_dry_run() {
 }
 
 #[test]
+fn dependency_tree_marks_shared_packages_and_stays_read_only() {
+    let (_dir, sync_dir) = fixture_sync_dir(&[
+        FixturePkg {
+            name: "app-one",
+            version: "1.0-1",
+            depends: &["shared"],
+        },
+        FixturePkg {
+            name: "app-two",
+            version: "1.0-1",
+            depends: &["shared"],
+        },
+        FixturePkg {
+            name: "shared",
+            version: "2.0-1",
+            depends: &["leaf"],
+        },
+        FixturePkg {
+            name: "leaf",
+            version: "3.0-1",
+            depends: &[],
+        },
+    ]);
+    let (_local, local_dir) = empty_local_dir();
+    let (_cache, cache_dir) = empty_cache_dir();
+    let out = run_archon(
+        &["plan", "app-one", "app-two", "--tree"],
+        &[
+            ("ARCHON_SYNC_DIR", sync_dir.to_str().unwrap()),
+            ("ARCHON_AUR_URL", UNREACHABLE_AUR_URL),
+            ("ARCHON_LOCAL_DIR", local_dir.to_str().unwrap()),
+            ("ARCHON_CACHE_DIR", cache_dir.to_str().unwrap()),
+        ],
+    );
+    assert!(out.status.success(), "{}", out.stderr);
+    assert!(out.stdout.contains("Dependency tree"));
+    assert!(
+        out.stdout
+            .contains("└─ shared  2.0-1  official  ↳ shown above")
+    );
+    assert_eq!(out.stdout.matches("leaf  3.0-1").count(), 1);
+    assert!(!out.stdout.contains("pacman -S"));
+    assert!(!out.stdout.contains('\u{1b}'));
+}
+
+#[test]
+fn fullscreen_commands_offer_plain_alternatives_when_piped() {
+    for (args, alternative) in [
+        (&["search", "demo", "--select"][..], "archon search <term>"),
+        (
+            &["transaction", "watch", "demo"][..],
+            "archon transaction show <id>",
+        ),
+    ] {
+        let out = run_archon(args, &[]);
+        assert!(!out.status.success());
+        assert!(out.stderr.contains(alternative), "{}", out.stderr);
+        assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
 fn package_not_found_anywhere_fails_with_clear_error() {
     let (_dir, sync_dir) = fixture_sync_dir(&[FixturePkg {
         name: "leaf",

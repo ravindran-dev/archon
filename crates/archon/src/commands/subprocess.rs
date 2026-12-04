@@ -62,6 +62,9 @@ impl CapturedOutput {
             })
             .take(120)
             .collect();
+        if crate::telemetry::enabled() {
+            return detail;
+        }
         format!(
             "{label} · {} KiB output · no output for {quiet}s · {detail}",
             self.bytes / 1024

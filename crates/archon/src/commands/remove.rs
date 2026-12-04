@@ -46,7 +46,14 @@ fn run_foreign_distro(
             backend.name()
         ))
     );
-    install::run_native_tool(backend.as_ref(), &argv, dry_run)
+    install::run_native_tool(
+        distro,
+        backend.as_ref(),
+        &argv,
+        dry_run,
+        "Remove Pipeline",
+        packages,
+    )
 }
 
 pub fn run(packages: &[String], dry_run: bool, yes: bool) -> Result<()> {

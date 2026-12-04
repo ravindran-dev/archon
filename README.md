@@ -105,6 +105,58 @@ archon check                     # native dependency consistency check
 Useful flags: `--dry-run` (plan only, no changes), `--yes` (skip archon's
 prompt), `--all` (search: show every match instead of the top 15).
 
+### Terminal views
+
+![Arch Linux upgrade dashboard showing recent pacman activity](docs/images/arch-upgrade-dashboard.png)
+
+On Arch Linux, `archon upgrade` opens an interactive pacman dashboard when
+run in a terminal. Review the command and recent pacman activity, then press
+Y to start the native upgrade or N to cancel. On wide terminals, the environment
+and journal sit beside the live pacman pane. Enter native confirmations and sudo
+credentials in that pane. F1 opens help and F5 toggles the journal. Pacman
+supplies download progress, rates and verification messages. In a second terminal,
+`archon upgrade --watch` follows pacman's configured log, including changes
+made by other pacman clients. Use ↑/↓ to scroll and End to follow the latest
+entries. This view also works before a transaction starts.
+
+- `archon search` opens a type-to-search picker on Arch. Type `google` or
+  `google browser` to find the stable Chrome package, `google-chrome`. The
+  picker matches words against package names and descriptions in the official
+  repositories and AUR. ↑/↓ selects, Enter previews, and F2 starts the install
+  workflow. `archon search firefox` starts with a query already entered.
+  Use `--all` for the full result set. Piped searches retain plain output.
+- `archon install google-chrome-bin` resolves the compatibility alias to
+  `google-chrome` and opens the install dashboard in an interactive Arch
+  terminal. Review the resolved plan and confirmations there. Archive
+  downloads, sandbox build stages, and native installation output appear
+  in the live pane. The package card shows version, repository, description,
+  plan counts, current stage and elapsed time. During AUR fetches the transfer
+  row measures source-file growth in the build directory. Pacman downloads
+  use the rates pacman prints. A centered private-input dialog appears when
+  a native prompt disables terminal echo. The field shows asterisks as you type
+  and forwards keystrokes directly to the native command.
+  `archon build ./path/to/pkgbuild` uses the same layout
+  for local builds and leaves the resulting archives in the build directory.
+- On Fedora and RHEL systems managed by DNF, interactive `install`,
+  `upgrade`, `reinstall`, `remove`, and `refresh` open the transaction
+  dashboard. DNF displays its package plan and progress in the live output
+  pane, and the transfer card shows the native rate when available. Password
+  prompts use the same masked input field. Use `--dry-run` to print the
+  native command for review.
+- `archon plan firefox --tree` shows the resolved Arch dependency tree with
+  versions, sources, installed markers, and links to shared dependencies.
+- `archon transaction watch ID` opens the dashboard for a saved Fedora
+  transaction. Run `archon transaction apply ID` in another terminal to follow
+  it live. Use ↑/↓ to scroll package changes, J or F5 to open the observed
+  journal, and Q or Esc to close. Closing the dashboard leaves the running
+  transaction in progress. The meter counts completed native stages, and the
+  package list shows planned changes. Checkpoints between screen refreshes
+  can be skipped in the observed journal.
+
+The terminal views use your terminal palette and respect `NO_COLOR`. For
+redirected output, use `archon search` and `archon transaction show ID`. The
+existing `--json` transaction commands retain their event schema.
+
 On Arch, normal installation uses the current local repository databases and
 does **not** refresh repositories or upgrade the system. Already-current
 requests finish without invoking pacman. Use `archon install qemu --refresh`

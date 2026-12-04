@@ -1,6 +1,6 @@
 //! Prepared native transactions and conservative crash recovery.
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::{
@@ -12,10 +12,12 @@ use std::thread::JoinHandle;
 use anyhow::{Context, Result, bail, ensure};
 use archon_distro::transaction::{TransactionPlan, TransactionRequest};
 use archon_distro::{Backend, Distro};
+use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::transaction_state::{ProcessIdentity, Record, Status, Store, state_directory};
+use crate::{color, ui};
 
 const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
 const MAX_LOG: u64 = 4 * 1024 * 1024;
@@ -375,17 +377,43 @@ fn drive_apply(
         return Ok(());
     }
     session.send(&json!({"approve": true}))?;
+    let progress = if !json_output
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+        && std::env::var_os("TERM").as_deref() != Some("dumb".as_ref())
+    {
+        let bar = ProgressBar::with_draw_target(Some(3), ProgressDrawTarget::stderr());
+        let template = if color::allows_color() {
+            "{spinner:.cyan} {msg} [{wide_bar:.cyan/black}] {pos}/{len} stages · {elapsed_precise}"
+        } else {
+            "{spinner} {msg} [{wide_bar}] {pos}/{len} stages · {elapsed_precise}"
+        };
+        bar.set_style(
+            ProgressStyle::with_template(template)
+                .expect("static progress template is valid")
+                .progress_chars("━╸─"),
+        );
+        bar.enable_steady_tick(std::time::Duration::from_millis(150));
+        Some(bar)
+    } else {
+        None
+    };
     loop {
         match session.next()? {
             Event::Checkpoint { phase } => {
                 record.set_status(checkpoint(record.status, &phase)?);
                 // Never authorize native work before its checkpoint is durable.
                 store.save(record)?;
-                emit(
-                    json_output,
-                    "progress",
-                    json!({"id": record.id, "phase": phase}),
-                );
+                if let Some(bar) = &progress {
+                    bar.set_position(ui::completed_phases(record.status).unwrap_or_default());
+                    bar.set_message(ui::status_label(record.status));
+                } else {
+                    emit(
+                        json_output,
+                        "progress",
+                        json!({"id": record.id, "phase": phase}),
+                    );
+                }
                 session.send(&json!({"continue": true}))?;
             }
             Event::Complete => {
@@ -399,6 +427,9 @@ fn drive_apply(
                 );
                 record.set_status(Status::Completed);
                 store.save(record)?;
+                if let Some(bar) = &progress {
+                    bar.finish_and_clear();
+                }
                 emit(json_output, "complete", json!({"id": record.id}));
                 return Ok(());
             }
@@ -483,6 +514,10 @@ pub fn recover(id: &str, json_output: bool) -> Result<()> {
 }
 
 fn print_plan(plan: &TransactionPlan) {
+    if std::io::stdout().is_terminal() {
+        print_terminal_plan(plan);
+        return;
+    }
     println!(
         "Native {} transaction: {:?}",
         plan.backend, plan.request.operation
@@ -518,6 +553,73 @@ fn print_plan(plan: &TransactionPlan) {
     for warning in &plan.warnings {
         println!("  {warning}");
     }
+}
+
+fn print_terminal_plan(plan: &TransactionPlan) {
+    use archon_distro::transaction::ChangeAction;
+
+    println!(
+        "{} {}  ·  {}",
+        color::cyan("╭─"),
+        color::bold(&format!("{:?} preview", plan.request.operation)),
+        plan.backend
+    );
+    let count = plan.changes.len();
+    println!(
+        "{}  {count} package {} · {} in archives · {} inbound installed",
+        color::cyan("│"),
+        if count == 1 { "change" } else { "changes" },
+        ui::bytes(plan.download_bytes),
+        ui::bytes(plan.install_bytes)
+    );
+    for change in &plan.changes {
+        let action = ui::action_label(change.action);
+        let action = match change.action {
+            ChangeAction::Remove | ChangeAction::Replaced => color::red(action),
+            ChangeAction::Downgrade => color::yellow(action),
+            _ => color::cyan(action),
+        };
+        println!(
+            "{}  {action}  {}  {}.{}",
+            color::cyan("│"),
+            color::bold(&ui::terminal_text(&change.package.name)),
+            ui::terminal_text(&change.package.version),
+            ui::terminal_text(&change.package.architecture)
+        );
+        println!(
+            "{}    {}",
+            color::cyan("│"),
+            color::dim(&format!(
+                "{} · {} · {} in archive",
+                ui::terminal_text(&change.repository),
+                ui::terminal_text(&change.reason),
+                ui::bytes(change.download_bytes)
+            ))
+        );
+        for (label, packages) in [
+            ("Replaces", &change.replaces),
+            ("Replaced by", &change.replaced_by),
+        ] {
+            for pkg in packages {
+                println!(
+                    "{}    {label} {} {}.{}",
+                    color::cyan("│"),
+                    ui::terminal_text(&pkg.name),
+                    ui::terminal_text(&pkg.version),
+                    ui::terminal_text(&pkg.architecture)
+                );
+            }
+        }
+    }
+    for warning in &plan.warnings {
+        println!(
+            "{}  {} {}",
+            color::cyan("│"),
+            color::yellow("!"),
+            ui::terminal_text(warning)
+        );
+    }
+    println!("{}", color::cyan("╰─"));
 }
 
 fn emit(json_output: bool, event: &str, fields: Value) {

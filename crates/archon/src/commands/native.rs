@@ -1,11 +1,12 @@
 //! Shared dispatch knows capabilities and privilege requirements, never distro argv.
+use std::io::IsTerminal;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use archon_distro::{Backend, Distro, Operation};
 
 use super::install::validate_package_names;
-use crate::ui;
+use crate::{color, ui};
 
 pub fn run(operation: Operation, packages: &[String], dry_run: bool, yes: bool) -> Result<()> {
     validate_package_names(packages)?;
@@ -30,21 +31,44 @@ pub fn run(operation: Operation, packages: &[String], dry_run: bool, yes: bool) 
     if operation.mutates() {
         ensure_mutable_host(&distro)?;
     }
-    println!(
-        "Detected {distro} — {} via {}",
-        operation.name(),
-        backend.name()
-    );
-    println!("Scope: {}", backend.scope());
     let root = backend.operation_needs_root(operation) && unsafe { libc::geteuid() } != 0;
-    println!("{}{}", if root { "sudo " } else { "" }, display_argv(&argv));
+    let command_line = format!("{}{}", if root { "sudo " } else { "" }, display_argv(&argv));
+    if operation.mutates() && std::io::stdout().is_terminal() {
+        println!(
+            "{} {}  ·  {}",
+            color::cyan("╭─"),
+            color::bold(&format!("{} preview", operation.name())),
+            backend.name()
+        );
+        println!("{}  {distro} · {}", color::cyan("│"), backend.scope());
+        println!("{}  {}", color::cyan("│"), ui::terminal_text(&command_line));
+        println!("{}", color::cyan("╰─"));
+    } else {
+        println!(
+            "Detected {distro} — {} via {}",
+            operation.name(),
+            backend.name()
+        );
+        println!("Scope: {}", backend.scope());
+        println!("{command_line}");
+    }
     if dry_run {
         println!("Command preview only; no native transaction was resolved or executed.");
         return Ok(());
     }
-    if operation.mutates() && !yes && !ui::confirm("Proceed with this operation?")? {
-        println!("aborted — nothing was changed.");
-        return Ok(());
+    if operation.mutates() && !yes {
+        let approved = if distro.is_arch()
+            && operation == Operation::Upgrade
+            && crate::tui::check_terminal("archon upgrade --dry-run").is_ok()
+        {
+            crate::tui::pacman::dashboard(Some(&command_line))?
+        } else {
+            ui::confirm("Proceed with this operation?")?
+        };
+        if !approved {
+            println!("aborted — nothing was changed.");
+            return Ok(());
+        }
     }
     let (program, args) = argv
         .split_first()
@@ -56,7 +80,33 @@ pub fn run(operation: Operation, packages: &[String], dry_run: bool, yes: bool) 
     } else {
         Command::new(program)
     };
-    let status = command.args(args).status().with_context(|| {
+    command.args(args);
+    let interactive_arch = distro.is_arch()
+        && operation == Operation::Upgrade
+        && crate::tui::check_terminal("archon upgrade --dry-run").is_ok();
+    let interactive_fedora = distro == Distro::Fedora
+        && matches!(
+            operation,
+            Operation::Upgrade | Operation::Reinstall | Operation::Refresh
+        )
+        && crate::tui::check_terminal("archon --help").is_ok();
+    let (title, activity) = match operation {
+        Operation::Reinstall => ("Reinstall Pipeline", packages.join(", ")),
+        Operation::Refresh => ("Repository Refresh", "Repository metadata".into()),
+        _ if interactive_fedora => ("Upgrade Pipeline", "System packages".into()),
+        _ => ("Upgrade Pipeline", "Upgrading & Installing Packages".into()),
+    };
+    let result = if interactive_arch || interactive_fedora {
+        crate::tui::pacman::run_pipeline(
+            &mut command,
+            &distro,
+            title,
+            &ui::terminal_text(&activity),
+        )
+    } else {
+        command.status().map_err(anyhow::Error::from)
+    };
+    let status = result.with_context(|| {
         format!(
             "cannot execute {program}; install the native tool required by the {} adapter",
             backend.name()

@@ -17,7 +17,9 @@ mod pgp;
 mod search;
 mod spinner;
 mod srcinfo;
+mod telemetry;
 mod transaction_state;
+mod tui;
 mod ui;
 
 use archon_distro::Operation;
@@ -72,6 +74,8 @@ enum TransactionCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Watch a saved transaction's checkpoints and package changes in the terminal.
+    Watch { id: String },
     /// Diagnose interruption and explain safe recovery without changing packages.
     Recover {
         id: String,
@@ -98,7 +102,7 @@ struct QueryOptions {
 }
 
 #[derive(Parser)]
-#[command(name = "archon", version, about, long_about = None)]
+#[command(name = "archon", version, about, long_about = None, styles = ui::help_styles())]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -125,7 +129,13 @@ enum Command {
         command: TransactionCommand,
     },
     /// Upgrade native packages (Nix: current user profile; Arch: official repos).
-    Upgrade(MutationOptions),
+    Upgrade {
+        #[command(flatten)]
+        options: MutationOptions,
+        /// Follow the pacman transaction log in a read-only Arch dashboard.
+        #[arg(long, conflicts_with_all = ["dry_run", "yes"])]
+        watch: bool,
+    },
     /// Refresh native repository metadata (Arch: use upgrade instead).
     Refresh(MutationOptions),
     /// Reinstall packages through the native backend.
@@ -195,6 +205,9 @@ enum Command {
         native: bool,
         #[arg(long, requires = "native")]
         json: bool,
+        /// Show the resolved Arch dependency tree, including shared dependencies.
+        #[arg(long, conflicts_with = "native")]
+        tree: bool,
     },
     /// Remove installed packages (delegates to `pacman -Rs`, which also
     /// removes any dependency no longer required by anything else).
@@ -226,10 +239,14 @@ enum Command {
     /// are ranked by AUR popularity (a proxy for what users actually
     /// install), exact matches first; the top 15 are shown by default.
     Search {
+        #[arg(default_value = "")]
         term: String,
         /// Show every match instead of the top 15.
         #[arg(long)]
         all: bool,
+        /// Browse Arch results interactively and preview the selected package's install plan.
+        #[arg(long)]
+        select: bool,
     },
     /// Install the root-owned receiver required for signed AUR package handoff.
     /// This copies the companion helper to /usr/local/libexec using sudo.
@@ -270,13 +287,41 @@ fn main() {
                 serde_json::json!({"schema_version": 1, "event": "error", "error": {"code": code, "message": format!("{error:#}")}})
             );
         } else {
-            eprintln!("Error: {error:#}");
+            ui::print_error(&error);
         }
         std::process::exit(1);
     }
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
+    use commands::install::Mode;
+
+    let pipeline = match &cli.command {
+        Command::Install {
+            packages,
+            dry_run: false,
+            ..
+        } => Some(("Install Pipeline", packages.join(", "))),
+        Command::Build { dir, .. } => Some(("Build Pipeline", dir.clone())),
+        _ => None,
+    };
+    if let Some((title, target)) = pipeline
+        && archon_distro::Distro::detect().is_arch()
+        && std::env::var_os("ARCHON_INSIDE_PANE").is_none()
+        && tui::check_terminal("archon --help").is_ok()
+    {
+        let mut process = std::process::Command::new(std::env::current_exe()?);
+        process
+            .args(std::env::args_os().skip(1))
+            .env("ARCHON_INSIDE_PANE", "1");
+        let status = tui::pacman::run_pipeline(
+            &mut process,
+            &archon_distro::Distro::Arch,
+            title,
+            &ui::terminal_text(&target),
+        )?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     match cli.command {
         Command::Transaction { command } => match command {
             TransactionCommand::Plan {
@@ -295,14 +340,23 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             }
             TransactionCommand::List { json } => commands::transaction::list(json),
             TransactionCommand::Show { id, json } => commands::transaction::show(&id, json),
+            TransactionCommand::Watch { id } => tui::watch(&id),
             TransactionCommand::Recover { id, json } => commands::transaction::recover(&id, json),
         },
         Command::SelfUpdate { root, dry_run, yes } => {
             commands::self_update::run(root, dry_run, yes)
         }
-        Command::Upgrade(options) => {
-            commands::native::run(Operation::Upgrade, &[], options.dry_run, options.yes)
+        Command::Upgrade { watch: true, .. } => {
+            anyhow::ensure!(
+                archon_distro::Distro::detect().is_arch(),
+                "Upgrade log watching requires Arch Linux and pacman"
+            );
+            tui::pacman::dashboard(None).map(|_| ())
         }
+        Command::Upgrade {
+            options,
+            watch: false,
+        } => commands::native::run(Operation::Upgrade, &[], options.dry_run, options.yes),
         Command::Refresh(options) => {
             commands::native::run(Operation::Refresh, &[], options.dry_run, options.yes)
         }
@@ -338,11 +392,19 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             yes,
             report,
             refresh,
-        } => commands::install::run(&packages, dry_run, yes, report, refresh),
+        } => {
+            let mode = if dry_run {
+                Mode::Preview
+            } else {
+                Mode::Install
+            };
+            commands::install::run(&packages, mode, yes, report, refresh)
+        }
         Command::Plan {
             packages,
             native: true,
             json,
+            ..
         } => commands::transaction::prepare(
             TransactionRequest {
                 operation: TransactionOperation::Install,
@@ -350,8 +412,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             },
             json,
         ),
-        Command::Plan { packages, .. } => {
-            commands::install::run(&packages, true, false, false, false)
+        Command::Plan { packages, tree, .. } => {
+            let mode = if tree { Mode::Tree } else { Mode::Preview };
+            commands::install::run(&packages, mode, false, false, false)
         }
         Command::Remove {
             packages,
@@ -361,7 +424,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Build { dir, report } => {
             commands::build::run(&commands::build::parse_dir(&dir), report)
         }
-        Command::Search { term, all } => commands::search::run(&term, all),
+        Command::Search { term, all, select } => commands::search::run(&term, all, select),
         Command::SetupHelper => {
             let executable = std::env::current_exe()?;
             let source = executable
