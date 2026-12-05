@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::Read;
 use std::time::{Duration, Instant};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -11,6 +12,7 @@ use crate::model::{AurPackage, RpcResponse};
 /// The AUR rejects overly long query strings; batch info requests well
 /// below that limit.
 const INFO_CHUNK: usize = 100;
+const MAX_RPC_RESPONSE: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AurError {
@@ -20,8 +22,32 @@ pub enum AurError {
     Rpc(String),
     #[error("AUR resolution exceeded its network deadline")]
     ResolutionDeadline,
+    #[error("AUR RPC response exceeds 32 MiB")]
+    OversizedResponse,
+    #[error("cannot read AUR RPC response: {0}")]
+    ReadResponse(#[from] std::io::Error),
+    #[error("invalid AUR RPC response: {0}")]
+    DecodeResponse(#[from] serde_json::Error),
     #[error("AUR package {name} has malformed metadata: {detail}")]
     BadMetadata { name: String, detail: String },
+}
+
+fn read_rpc(response: reqwest::blocking::Response) -> Result<RpcResponse, AurError> {
+    let response = response.error_for_status()?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > MAX_RPC_RESPONSE)
+    {
+        return Err(AurError::OversizedResponse);
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(MAX_RPC_RESPONSE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RPC_RESPONSE {
+        return Err(AurError::OversizedResponse);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 /// Blocking AUR RPC client with a per-instance response cache.
@@ -83,14 +109,13 @@ impl AurClient {
 
         for chunk in misses.chunks(INFO_CHUNK) {
             let params: Vec<(&str, &str)> = chunk.iter().map(|n| ("arg[]", n.as_str())).collect();
-            let resp: RpcResponse = self
-                .http
-                .get(format!("{}/rpc/v5/info", self.base_url))
-                .query(&params)
-                .timeout(self.request_timeout()?)
-                .send()?
-                .error_for_status()?
-                .json()?;
+            let resp = read_rpc(
+                self.http
+                    .get(format!("{}/rpc/v5/info", self.base_url))
+                    .query(&params)
+                    .timeout(self.request_timeout()?)
+                    .send()?,
+            )?;
             if resp.kind == "error" {
                 return Err(AurError::Rpc(
                     resp.error.unwrap_or_else(|| "unknown error".into()),
@@ -121,14 +146,13 @@ impl AurClient {
     /// only partial metadata, so this returns names for a follow-up
     /// [`AurClient::info`].
     pub fn search_by_provides(&self, dep_name: &str) -> Result<Vec<AurPackage>, AurError> {
-        let resp: RpcResponse = self
-            .http
-            .get(format!("{}/rpc/v5/search/{dep_name}", self.base_url))
-            .query(&[("by", "provides")])
-            .timeout(self.request_timeout()?)
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let resp = read_rpc(
+            self.http
+                .get(format!("{}/rpc/v5/search/{dep_name}", self.base_url))
+                .query(&[("by", "provides")])
+                .timeout(self.request_timeout()?)
+                .send()?,
+        )?;
         if resp.kind == "error" {
             return Err(AurError::Rpc(
                 resp.error.unwrap_or_else(|| "unknown error".into()),
@@ -143,13 +167,12 @@ impl AurClient {
     /// partial metadata only, same caveat as
     /// [`AurClient::search_by_provides`].
     pub fn search_by_name(&self, term: &str) -> Result<Vec<AurPackage>, AurError> {
-        let resp: RpcResponse = self
-            .http
-            .get(format!("{}/rpc/v5/search/{term}", self.base_url))
-            .query(&[("by", "name")])
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let resp = read_rpc(
+            self.http
+                .get(format!("{}/rpc/v5/search/{term}", self.base_url))
+                .query(&[("by", "name")])
+                .send()?,
+        )?;
         if resp.kind == "error" {
             return Err(AurError::Rpc(
                 resp.error.unwrap_or_else(|| "unknown error".into()),
@@ -159,18 +182,17 @@ impl AurClient {
     }
 
     pub fn search_descriptions(&self, term: &str) -> Result<Vec<AurPackage>, AurError> {
-        let resp: RpcResponse = self
-            .http
-            .get(format!("{}/rpc/", self.base_url))
-            .query(&[
-                ("v", "5"),
-                ("type", "search"),
-                ("by", "name-desc"),
-                ("arg", term),
-            ])
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let resp = read_rpc(
+            self.http
+                .get(format!("{}/rpc/", self.base_url))
+                .query(&[
+                    ("v", "5"),
+                    ("type", "search"),
+                    ("by", "name-desc"),
+                    ("arg", term),
+                ])
+                .send()?,
+        )?;
         if resp.kind == "error" {
             return Err(AurError::Rpc(resp.error.unwrap_or_default()));
         }
@@ -243,6 +265,35 @@ mod tests {
             client.search_by_provides("example"),
             Err(AurError::ResolutionDeadline)
         ));
+    }
+
+    #[test]
+    fn oversized_metadata_response_is_rejected_before_reading_its_body() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.local_addr().unwrap());
+        let sender = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            // Read the request headers before sending an oversized length.
+            let mut request = BufReader::new(&stream);
+            loop {
+                let mut line = String::new();
+                if request.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                MAX_RPC_RESPONSE + 1
+            )
+            .unwrap();
+        });
+        let client = AurClient::new(endpoint).unwrap();
+        assert!(matches!(
+            client.info(&["demo".into()]),
+            Err(AurError::OversizedResponse)
+        ));
+        sender.join().unwrap();
     }
 
     /// Minimal canned-response HTTP server: routes are (path-substring,

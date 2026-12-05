@@ -1102,7 +1102,7 @@ elif sys.argv[1:4] != ['pacman', '-S', '--needed']:
     assert!(normal.status.success(), "{}", normal.stderr);
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
-        "pacman -S --needed app oldlib\n"
+        "pacman -S --needed -- app oldlib\n"
     );
     assert!(!normal.stdout.contains("pacman -Syu"));
     std::fs::write(&log, "").unwrap();
@@ -1156,7 +1156,7 @@ elif sys.argv[1:4] != ['pacman', '-S', '--needed']:
     );
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
-        "pacman -Syu\npacman -S --needed app newlib\n"
+        "pacman -Syu\npacman -S --needed -- app newlib\n"
     );
     let (_empty, empty) = fixture_sync_dir(&[]);
     std::fs::copy(
@@ -1173,7 +1173,7 @@ elif sys.argv[1:4] != ['pacman', '-S', '--needed']:
     );
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
-        "pacman -Syu\npacman -S --needed app newlib\n"
+        "pacman -Syu\npacman -S --needed -- app newlib\n"
     );
     drop(old);
 }

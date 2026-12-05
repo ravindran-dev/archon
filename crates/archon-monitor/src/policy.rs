@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use archon_monitor_common::{EventKind, SyscallEvent};
+use archon_monitor_common::{EventKind, SyscallEvent, open_flags};
 
 /// Build tools every PKGBUILD reasonably invokes: compilers/linkers,
 /// archive tools, build-system drivers, and common coreutils. Deliberately
@@ -32,6 +32,7 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     "nm",
     "objcopy",
     "objdump",
+    "readelf",
     "strip",
     "ranlib",
     "rustc",
@@ -108,6 +109,9 @@ pub const DEFAULT_ALLOWED_TOOLS: &[&str] = &[
     // packaging / checksums (makepkg itself and its helpers)
     "makepkg",
     "bwrap",
+    "timeout",
+    "sleep",
+    "pacman",
     "fakeroot",
     "faked",
     "gpg",
@@ -165,6 +169,7 @@ impl std::fmt::Display for FlagReason {
 /// Policy for one build: what's in-bounds for this specific package.
 pub struct Policy {
     build_dir: PathBuf,
+    source_dir: Option<PathBuf>,
     allowed_tools: HashSet<String>,
     allowed_ips: HashSet<Ipv4Addr>,
 }
@@ -177,12 +182,17 @@ impl Policy {
     pub fn new(build_dir: impl Into<PathBuf>, allowed_ips: HashSet<Ipv4Addr>) -> Self {
         Self {
             build_dir: build_dir.into(),
+            source_dir: None,
             allowed_tools: DEFAULT_ALLOWED_TOOLS
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
             allowed_ips,
         }
+    }
+
+    pub fn allow_source_writes(&mut self, path: PathBuf) {
+        self.source_dir = Some(path);
     }
 
     pub fn allow_tool(&mut self, name: impl Into<String>) -> &mut Self {
@@ -224,13 +234,63 @@ impl Policy {
             return None; // reads (headers, libs, pacman db, ...) are expected
         }
         let path = event.path_str();
-        if path.is_empty() || self.is_inside_build_dir(path) {
+        if path.is_empty()
+            || self.is_inside_build_dir(path)
+            || self
+                .source_dir
+                .as_ref()
+                .is_some_and(|dir| Path::new(path).starts_with(dir))
+        {
             return None;
         }
         // /dev/null and friends are a universally harmless write target
         // (compilers redirect there constantly) and not part of any
         // package's output — exempt rather than flag every -o /dev/null.
         if path.starts_with("/dev/") || path.starts_with("/proc/self/") || path == "/tmp" {
+            return None;
+        }
+        // Bubblewrap creates placeholders for its private devices and
+        // read-only file binds. The flags and names match observed setup
+        // operations, so ordinary recipe writes keep their verdicts.
+        const BWRAP_PLACEHOLDER_FLAGS: u32 = 0o2400701;
+        const BWRAP_PLACEHOLDERS: &[&str] = &[
+            "null",
+            "zero",
+            "full",
+            "random",
+            "urandom",
+            "tty",
+            "group",
+            "hosts",
+            "ld.so.cache",
+            "localtime",
+            "makepkg.conf",
+            "nsswitch.conf",
+            "passwd",
+            "resolv.conf",
+            "cert.pem",
+            "openssl.cnf",
+        ];
+        if event.comm_str() == "bwrap"
+            && event.open_flags == BWRAP_PLACEHOLDER_FLAGS
+            && BWRAP_PLACEHOLDERS.contains(&path)
+        {
+            return None;
+        }
+        // makepkg writes these native archive metadata files using Bash
+        // redirection from the package directory. The tracepoint reports
+        // the bare relative filename for those opens.
+        if event.comm_str() == "bash"
+            && event.open_flags
+                == (open_flags::O_WRONLY | open_flags::O_CREAT | open_flags::O_TRUNC)
+            && matches!(path, ".PKGINFO" | ".BUILDINFO" | ".MTREE")
+        {
+            return None;
+        }
+        if event.comm_str() == "touch"
+            && event.open_flags == 0o4501
+            && matches!(path, ".PKGINFO" | ".BUILDINFO" | ".MTREE")
+        {
             return None;
         }
         // Bare (no directory prefix) opens of the sandbox's own
@@ -265,8 +325,6 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use archon_monitor_common::open_flags;
-
     fn exec_event(path: &str) -> SyscallEvent {
         let mut ev = SyscallEvent::zeroed(EventKind::Exec);
         ev.path[..path.len()].copy_from_slice(path.as_bytes());
@@ -322,6 +380,16 @@ mod tests {
     fn readonly_open_outside_build_dir_passes() {
         let ev = open_event("/usr/include/stdio.h", 0);
         assert_eq!(policy().evaluate(&ev), None);
+    }
+
+    #[test]
+    fn bubblewrap_placeholder_flags_do_not_exempt_recipe_writes() {
+        let mut event = open_event("resolv.conf", 0o2400701);
+        assert!(policy().evaluate(&event).is_some());
+        event.comm[..5].copy_from_slice(b"bwrap");
+        assert!(policy().evaluate(&event).is_none());
+        event.open_flags = open_flags::O_WRONLY;
+        assert!(policy().evaluate(&event).is_some());
     }
 
     #[test]

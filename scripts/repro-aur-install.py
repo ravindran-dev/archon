@@ -9,6 +9,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cargo_artifacts
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get('ARCHON_AUDIT_BIN', ROOT / 'target/debug/archon'))
 DIRECT = False
@@ -39,7 +41,7 @@ def run_case(case):
 import json, os, pathlib, sys
 if '--version' in sys.argv:
     print('bubblewrap fixture'); sys.exit(0)
-if '--noextract' in sys.argv:
+if '--holdver' in sys.argv:
     if os.environ['FIXTURE_CASE'] == 'build-failure': sys.exit(7)
     if os.environ['FIXTURE_CASE'] != 'missing-artifact':
         dest = pathlib.Path(sys.argv[sys.argv.index('--chdir') + 1])
@@ -248,14 +250,14 @@ pub fn audit_unmonitored_install() -> Result<()> {
         app.meta.package_base = Some("suite".into());
         let mut library = app.clone();
         library.meta.name = "fixture-lib".into();
-        build_aur_packages_with_installer(&aur, &[library, app], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[library, app], &FixtureInstaller, None)
     } else if std::env::var("FIXTURE_CASE").as_deref() == Ok("dependency-chain") {
         let mut dependency = pkg.clone();
         dependency.meta.name = "z-lib".into();
         dependency.meta.package_base = Some("z-lib".into());
-        build_aur_packages_with_installer(&aur, &[dependency, pkg], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[dependency, pkg], &FixtureInstaller, None)
     } else {
-        build_aur_packages_with_installer(&aur, &[pkg], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[pkg], &FixtureInstaller, None)
     }
 }
 """
@@ -278,37 +280,10 @@ pub fn audit_unmonitored_install() -> Result<()> {
     (directory / 'main.rs').write_text(modules)
     manifest = tomllib.loads((ROOT / 'crates/archon/Cargo.toml').read_text())
     output = directory / 'direct-install'
-    artifact_file = os.environ.get('ARCHON_AUDIT_ARTIFACTS')
-    if artifact_file:
-        messages = Path(artifact_file).read_text()
-    else:
-        messages = subprocess.check_output(
-            ['cargo', 'build', '--locked', '--bins', '--message-format=json'],
-            cwd=ROOT, text=True,
-        )
-
-    libraries = {}
-    search_paths = set()
-    for line in messages.splitlines():
-        event = json.loads(line)
-        if event['reason'] == 'compiler-artifact':
-            for filename in event['filenames']:
-                library = Path(filename)
-                if library.suffix in {'.rlib', '.so'}:
-                    search_paths.add(f'dependency={library.parent}')
-                if library.suffix == '.rlib':
-                    libraries[event['target']['name']] = library
-        elif event['reason'] == 'build-script-executed':
-            search_paths.update(event['linked_paths'])
+    dependencies = [name.replace('-', '_') for name in manifest['dependencies']]
     command = ['rustc', '--edition=2024', '--cfg', 'test', '-Adead_code',
                str(directory / 'main.rs'), '-o', str(output)]
-    for path in sorted(search_paths):
-        command += ['-L', path]
-    for dependency in manifest['dependencies']:
-        name = dependency.replace('-', '_')
-        if name not in libraries:
-            raise RuntimeError(f'Cargo did not report a compiled library for {name}')
-        command += ['--extern', f'{name}={libraries[name]}']
+    command += cargo_artifacts.flags(ROOT, dependencies, artifacts=os.environ.get('ARCHON_AUDIT_ARTIFACTS'))
     env = dict(os.environ, CARGO_PKG_VERSION="audit")
     subprocess.run(command, check=True, env=env)
     return output

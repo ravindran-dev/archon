@@ -40,7 +40,7 @@ use archon_distro::Distro;
 use archon_monitor::{BuildReport, EventStore, FlaggedEvent, Monitor, Policy};
 use archon_repo::OfficialRepos;
 use archon_resolver::{PlannedPackage, ResolveError, Resolver};
-use archon_sandbox::{BuildStage, SandboxRunner};
+use archon_sandbox::{BuildDiskBudget, BuildStage, SandboxRunner};
 use archon_types::PackageProvider;
 
 use super::subprocess::{self, OutputCapture};
@@ -83,6 +83,10 @@ pub(crate) fn cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp/archon-cache"))
 }
 
+fn use_metadata_cache() -> bool {
+    (unsafe { libc::geteuid() } != 0) && std::env::var_os("ARCHON_NO_METADATA_CACHE").is_none()
+}
+
 /// Match enabled repositories and precedence to pacman's effective config.
 /// Fixture databases retain an isolated, deterministic order.
 pub(crate) fn load_official_repos(cached: bool) -> Result<OfficialRepos> {
@@ -91,7 +95,7 @@ pub(crate) fn load_official_repos(cached: bool) -> Result<OfficialRepos> {
         order.split(':').map(str::to_string).collect::<Vec<_>>()
     } else if std::env::var_os("ARCHON_SYNC_DIR").is_some() {
         // Hermetic test fixtures are intentionally independent of host config.
-        return if cached && unsafe { libc::geteuid() } != 0 {
+        return if cached && use_metadata_cache() {
             Ok(OfficialRepos::load_cached(
                 Path::new(&directory),
                 archon_repo::DEFAULT_REPO_ORDER,
@@ -129,7 +133,7 @@ pub(crate) fn load_official_repos(cached: bool) -> Result<OfficialRepos> {
     Ok(OfficialRepos::load_configured(
         Path::new(&directory),
         &names,
-        (cached && unsafe { libc::geteuid() } != 0).then_some(cache.as_path()),
+        (cached && use_metadata_cache()).then_some(cache.as_path()),
     )?)
 }
 
@@ -137,15 +141,12 @@ pub(crate) fn load_official_repos(cached: bool) -> Result<OfficialRepos> {
 /// already on the system, never for resolution itself, so any failure
 /// (missing dir, permissions) just falls back to showing everything —
 /// the same as if this lookup didn't exist at all.
-fn load_local_db() -> Option<archon_repo::LocalDb> {
-    if unsafe { libc::geteuid() } == 0 {
-        archon_repo::LocalDb::load(Path::new(&local_dir())).ok()
+pub(crate) fn load_local_metadata() -> Result<archon_repo::LocalDb, archon_repo::LocalDbError> {
+    let directory = local_dir();
+    if use_metadata_cache() {
+        archon_repo::LocalDb::load_cached(Path::new(&directory), &cache_dir().join("local-db.json"))
     } else {
-        archon_repo::LocalDb::load_cached(
-            Path::new(&local_dir()),
-            &cache_dir().join("local-db.json"),
-        )
-        .ok()
+        archon_repo::LocalDb::load(Path::new(&directory))
     }
 }
 
@@ -208,7 +209,8 @@ pub(crate) fn run_native_tool(
     title: &str,
     packages: &[String],
 ) -> Result<()> {
-    let display = if backend.needs_root() {
+    let elevate = backend.needs_root() && unsafe { libc::geteuid() } != 0;
+    let display = if elevate {
         format!("sudo {}", argv.join(" "))
     } else {
         argv.join(" ")
@@ -217,9 +219,9 @@ pub(crate) fn run_native_tool(
     if dry_run {
         return Ok(());
     }
-    let mut cmd = if backend.needs_root() {
+    let mut cmd = if elevate {
         let mut c = Command::new("sudo");
-        c.args(argv);
+        c.arg("--").args(argv);
         c
     } else {
         let mut c = Command::new(&argv[0]);
@@ -344,7 +346,7 @@ fn run_with_history(
                 .context("cannot reload installed packages after refresh")?,
         )
     } else {
-        load_local_db()
+        load_local_metadata().ok()
     };
     let installed_names: std::collections::HashSet<String> = local_db
         .as_ref()
@@ -484,20 +486,41 @@ fn run_with_history(
         return Ok(());
     }
 
-    if !plan.official.is_empty() {
-        install_official(&plan.official, local_db.as_ref())?;
-    }
-
-    let pending = pending_aur(&plan.aur, local_db.as_ref());
-    preflight_aur(&pending, report)?;
-    if !pending.is_empty() {
-        if report {
-            build_aur_packages_monitored(&aur, &pending)?;
-        } else {
-            build_aur_packages(&aur, &pending)?;
+    let mut journal = crate::transaction_state::ArchInstallJournal::start(packages)?;
+    println!("Arch install journal {}", journal.record.id);
+    let outcome = (|| {
+        let names = official_install_targets(&plan.official, local_db.as_ref());
+        if !names.is_empty() {
+            journal.native_batch(
+                names.iter().map(|name| (*name).to_string()).collect(),
+                || install_official(&plan.official, &names),
+            )?;
         }
-    } else if !plan.aur.is_empty() {
-        println!("all resolved AUR packages are installed and up to date");
+
+        let pending = pending_aur(&plan.aur, local_db.as_ref());
+        if !pending.is_empty() {
+            if report {
+                build_aur_packages_monitored(&aur, &pending, &mut journal)?;
+            } else {
+                build_aur_packages_with_installer(
+                    &aur,
+                    &pending,
+                    &RootInstaller,
+                    Some(&mut journal),
+                )?;
+            }
+        } else if !plan.aur.is_empty() {
+            println!("all resolved AUR packages are installed and up to date");
+        }
+        Ok(())
+    })();
+    journal.finish(outcome)?;
+    if !journal.record.skipped.is_empty() {
+        println!(
+            "Skipped AUR packages: {}",
+            journal.record.skipped.join(", ")
+        );
+        return Ok(());
     }
     println!(
         "{} Requested packages are installed: {}",
@@ -706,22 +729,20 @@ fn synchronize_system() -> Result<()> {
     Ok(())
 }
 
-fn install_official(pkgs: &[PlannedPackage], local: Option<&archon_repo::LocalDb>) -> Result<()> {
-    let names: Vec<&str> = pkgs
-        .iter()
+fn official_install_targets<'a>(
+    pkgs: &'a [PlannedPackage],
+    local: Option<&archon_repo::LocalDb>,
+) -> Vec<&'a str> {
+    pkgs.iter()
         .filter(|p| !local.is_some_and(|db| db.satisfies(&p.meta.name, &p.meta.version)))
         .map(|p| p.meta.name.as_str())
-        .collect();
-    if names.is_empty() {
-        println!(
-            "{}",
-            color::dim("all resolved official packages are installed and up to date")
-        );
-        return Ok(());
-    }
+        .collect()
+}
+
+fn install_official(pkgs: &[PlannedPackage], names: &[&str]) -> Result<()> {
     println!(
         "{}",
-        color::dim(&format!("pacman -S --needed {}", names.join(" ")))
+        color::dim(&format!("pacman -S --needed -- {}", names.join(" ")))
     );
     if let Some(p) = pkgs.iter().find(|p| p.meta.name == names[0]) {
         crate::telemetry::package(&p.meta);
@@ -730,8 +751,8 @@ fn install_official(pkgs: &[PlannedPackage], local: Option<&archon_repo::LocalDb
     let status = Command::new("sudo")
         .arg("pacman")
         .arg("-S")
-        .arg("--needed")
-        .args(&names)
+        .args(["--needed", "--"])
+        .args(names)
         .status()
         .context("failed to execute pacman (is it installed and in PATH?)")?;
     if !status.success() {
@@ -863,7 +884,7 @@ fn run_source_command(
     let child = spawn_source_command(command, user, directory)?;
     let mut child = subprocess::ManagedChild::new(child);
     let capture = OutputCapture::start(&mut child);
-    let status = capture.wait_with_progress(&mut child, &spinner, label)?;
+    let status = capture.wait_with_progress(&mut child, &spinner, label, || Ok(()))?;
     let output = capture.finish()?;
     if !status.success() {
         spinner.fail(label);
@@ -881,6 +902,8 @@ pub(crate) fn build_in_sandbox(
     pkg_dir: &Path,
     pkg_name: &str,
 ) -> Result<()> {
+    let mut disk = BuildDiskBudget::new()?;
+    disk.check_due(pkg_dir, None)?;
     crate::pgp::import_build_keys(pkg_dir);
     for stage in [BuildStage::Fetch, BuildStage::Build] {
         let (action, completed, failure) = match stage {
@@ -889,24 +912,32 @@ pub(crate) fn build_in_sandbox(
         };
         let label = format!("{action} {pkg_name}");
         let spinner = Spinner::build(&label, if stage == BuildStage::Fetch { 0 } else { 1 });
-        let _transfer = if stage == BuildStage::Fetch {
-            crate::telemetry::FetchMonitor::start(pkg_dir)
-        } else {
-            None
-        };
         let child = runner
             .spawn_stage(stage)
             .with_context(|| format!("failed to start {stage:?} stage for {pkg_name}"))?;
+        let sources = runner.source_download_dir();
+        let _transfer = if stage == BuildStage::Fetch {
+            runner
+                .source_download_dir()
+                .as_deref()
+                .and_then(crate::telemetry::FetchMonitor::start)
+        } else {
+            None
+        };
         let mut child = subprocess::ManagedChild::new(child);
         let capture = OutputCapture::start(&mut child);
         let status = capture
-            .wait_with_progress(&mut child, &spinner, &label)
+            .wait_with_progress(&mut child, &spinner, &label, || {
+                disk.check_due(pkg_dir, sources.as_deref())?;
+                Ok(())
+            })
             .context("failed to wait on sandboxed build")?;
+        disk.check(pkg_dir, sources.as_deref())?;
         let output = capture.finish()?;
         if !status.success() {
             spinner.fail(format!("{failure} {pkg_name}"));
             subprocess::print_if_nonempty(&output);
-            bail!("sandboxed build failed for {pkg_name} ({stage:?} stage)");
+            bail!("{stage:?} stage failed for {pkg_name}: makepkg exited with {status}");
         }
         spinner.success(format!("{completed} {pkg_name}"));
     }
@@ -916,14 +947,11 @@ pub(crate) fn build_in_sandbox(
 /// Build and install in dependency order so each AUR dependency is
 /// available before building its dependents. Pacman owns installation,
 /// privilege elevation and its transaction confirmation.
-fn build_aur_packages(aur: &AurClient, pkgs: &[PlannedPackage]) -> Result<()> {
-    build_aur_packages_with_installer(aur, pkgs, &RootInstaller)
-}
-
 fn build_aur_packages_with_installer(
     aur: &AurClient,
     pkgs: &[PlannedPackage],
     installer: &dyn ArchiveInstaller,
+    mut journal: Option<&mut crate::transaction_state::ArchInstallJournal>,
 ) -> Result<()> {
     ensure_bwrap()?;
     installer.preflight()?;
@@ -943,7 +971,9 @@ fn build_aur_packages_with_installer(
             let lock = crate::build_lock::BuildLock::acquire(&dest)?;
             (dest, lock)
         };
-        let runner = SandboxRunner::new(&dest).capture_output(true);
+        let runner = SandboxRunner::new(&dest)
+            .with_srcinfo()
+            .capture_output(true);
         build_in_sandbox(&runner, &dest, pkg.meta.build_base())?;
         let files = built_group_files(&dest, &group)?;
         drop(package_lock);
@@ -953,7 +983,14 @@ fn build_aur_packages_with_installer(
             color::bold(&pkg.meta.name)
         );
         crate::telemetry::stage("Install built archive");
-        installer.install(&files)?;
+        if let Some(journal) = journal.as_deref_mut() {
+            journal.native_batch(
+                group.iter().map(|pkg| pkg.meta.name.clone()).collect(),
+                || installer.install(&files),
+            )?;
+        } else {
+            installer.install(&files)?;
+        }
     }
     println!("\nInstalled {} AUR package(s).", pkgs.len());
     Ok(())
@@ -1038,7 +1075,11 @@ pub(crate) fn require_monitoring_privileges() -> Result<Privileges> {
 
 /// Phase 3+ path: clone, build under eBPF observation, evaluate the
 /// policy, print a report, and only offer `pacman -U` if it's clean.
-fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Result<()> {
+fn build_aur_packages_monitored(
+    aur: &AurClient,
+    pkgs: &[PlannedPackage],
+    journal: &mut crate::transaction_state::ArchInstallJournal,
+) -> Result<()> {
     ensure_bwrap()?;
     let privileges = require_monitoring_privileges()?;
     crate::archive::check_handoff_policy()?;
@@ -1076,12 +1117,13 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
             &dest,
             pkg.meta.build_base(),
             &privileges,
+            true,
         )?;
 
         ui::print_report(&report);
         if !report.is_clean() {
             bail!(
-                "refusing to install AUR base {}: monitoring reported violations or captured no events",
+                "refusing to install AUR base {}: monitoring was incomplete or reported violations",
                 pkg.meta.build_base()
             );
         }
@@ -1090,6 +1132,10 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
         drop(package_lock);
         if !ui::confirm(&format!("Install {} now via pacman -U?", pkg.meta.name))? {
             println!("skipped — package left at {}", dest.display());
+            journal
+                .record
+                .skipped
+                .extend(group.iter().map(|pkg| pkg.meta.name.clone()));
             continue;
         }
         println!(
@@ -1101,7 +1147,10 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
                 .join(" ")
         );
         crate::telemetry::stage("Install signed archive");
-        RootInstaller.install(&pkg_files)?;
+        journal.native_batch(
+            group.iter().map(|pkg| pkg.meta.name.clone()).collect(),
+            || RootInstaller.install(&pkg_files),
+        )?;
     }
 
     Ok(())
@@ -1130,7 +1179,10 @@ impl BuildCgroup {
             PathBuf::from(CGROUP_ROOT).join(format!("build-{pkg_name}-{}", std::process::id()));
         std::fs::create_dir(&path)
             .with_context(|| format!("failed to create cgroup {}", path.display()))?;
-        Ok(Self { path })
+        let group = Self { path };
+        archon_sandbox::limit_build_cgroup(Path::new(CGROUP_ROOT), &group.path)
+            .context("cannot apply monitored build cgroup resource limits")?;
+        Ok(group)
     }
 
     /// The ID `bpf_get_current_cgroup_id()` reports for processes in this
@@ -1160,19 +1212,27 @@ pub(crate) fn run_monitored_build(
     dest: &Path,
     pkg_name: &str,
     privileges: &Privileges,
+    use_srcinfo: bool,
 ) -> Result<BuildReport> {
+    let mut disk = BuildDiskBudget::new()?;
+    disk.check_due(dest, None)?;
     // Preparation also crosses the sandbox boundary as the build user.
     // Never touch a package-controlled .gnupg from the privileged parent.
     let key_runner = SandboxRunner::new(dest).run_as(privileges.uid, privileges.gid);
     crate::pgp::import_build_keys_with_runner(dest, &key_runner);
 
     let allowed_ips = srcinfo::resolve_allowed_ips(dest);
-    let policy = Policy::new(dest, allowed_ips);
+    let mut policy = Policy::new(dest, allowed_ips);
     let build_id = store
         .start_build(pkg_name, unix_now())
         .context("failed to record build start")?;
 
     let cgroup = BuildCgroup::create(pkg_name)?;
+    // Each build starts with an empty ring and a fresh baseline, even
+    // when the same monitor is reused after a previous build.
+    monitor.set_target_cgroup(0)?;
+    monitor.drain_events()?;
+    let baseline = monitor.attempted_events()?;
     monitor
         .set_target_cgroup(cgroup.id()?)
         .context("failed to point the monitor at the build's cgroup")?;
@@ -1182,7 +1242,12 @@ pub(crate) fn run_monitored_build(
     // parent after spawn() would race bwrap's internal fork for its
     // --unshare-pid init process, which live testing showed reliably
     // losing that race.
-    let runner = SandboxRunner::new(dest)
+    let runner = if use_srcinfo {
+        SandboxRunner::new(dest).with_srcinfo()
+    } else {
+        SandboxRunner::new(dest)
+    };
+    let runner = runner
         .run_as(privileges.uid, privileges.gid)
         .join_cgroup(&cgroup.path)
         .capture_output(true);
@@ -1197,19 +1262,29 @@ pub(crate) fn run_monitored_build(
         };
         let label = format!("{action} {pkg_name}");
         let spinner = Spinner::build(&label, if stage == BuildStage::Fetch { 0 } else { 1 });
-        let _transfer = if stage == BuildStage::Fetch {
-            crate::telemetry::FetchMonitor::start(dest)
-        } else {
-            None
-        };
         let child = runner
             .spawn_stage(stage)
             .with_context(|| format!("failed to start {stage:?} stage for {pkg_name}"))?;
+        if stage == BuildStage::Fetch
+            && let Some(path) = runner.source_download_dir()
+        {
+            policy.allow_source_writes(path);
+        }
+        let sources = runner.source_download_dir();
+        let _transfer = if stage == BuildStage::Fetch {
+            runner
+                .source_download_dir()
+                .as_deref()
+                .and_then(crate::telemetry::FetchMonitor::start)
+        } else {
+            None
+        };
         let mut child = subprocess::ManagedChild::new(child);
         let capture = OutputCapture::start(&mut child);
 
         let mut last_progress = std::time::Instant::now();
         let status = loop {
+            disk.check_due(dest, sources.as_deref())?;
             if last_progress.elapsed() >= Duration::from_millis(200) {
                 capture.update_progress(&spinner, &label);
                 last_progress = std::time::Instant::now();
@@ -1243,6 +1318,7 @@ pub(crate) fn run_monitored_build(
             &mut total_events,
             &mut flagged,
         )?;
+        disk.check(dest, sources.as_deref())?;
         let output = capture.finish()?;
 
         if !status.success() {
@@ -1259,9 +1335,28 @@ pub(crate) fn run_monitored_build(
         }
     }
 
+    monitor.set_target_cgroup(0)?;
+    drain_and_record(
+        monitor,
+        store,
+        &policy,
+        build_id,
+        &mut total_events,
+        &mut flagged,
+    )?;
+    let attempted = monitor.attempted_events()?.wrapping_sub(baseline);
+    anyhow::ensure!(
+        attempted >= total_events as u64,
+        "eBPF event counters are inconsistent; refusing to authorize installation"
+    );
+    let lost_events = attempted - total_events as u64;
+    store
+        .record_capture(build_id, total_events, lost_events)
+        .context("failed to record monitor capture totals")?;
     Ok(BuildReport {
         package: pkg_name.to_string(),
         total_events,
+        lost_events,
         flagged,
     })
 }
@@ -1540,20 +1635,42 @@ mod tests {
             eprintln!("requires bubblewrap for real source-isolation testing");
             return;
         }
-        // /var/tmp stays visible read-only inside the sandbox, unlike /tmp.
-        let root = tempfile::Builder::new()
-            .prefix("archon-git-fixture-")
-            .tempdir_in("/var/tmp")
-            .unwrap();
-        let remote = root.path().join("fixture.git");
+        use std::io::BufRead;
+        let root = tempfile::tempdir().unwrap();
+        let remote = root.path().join("worktree");
         std::fs::create_dir(&remote).unwrap();
         git(&remote, &["init", "-b", "main"]);
         commit(&remote, "version one");
+        git(&remote, &["update-server-info"]);
+        std::os::unix::fs::symlink(remote.join(".git"), root.path().join("fixture.git")).unwrap();
+        let server = Command::new("python3")
+            .args([
+                "-c",
+                "from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
+\
+                 server = ThreadingHTTPServer(('127.0.0.1', 0), SimpleHTTPRequestHandler)
+\
+                 print(server.server_port, flush=True)
+\
+                 server.serve_forever()",
+            ])
+            .current_dir(root.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("python3 is required for the local Git source fixture");
+        let mut server = subprocess::ManagedChild::new(server);
+        let mut port = String::new();
+        std::io::BufReader::new(server.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        let port = port.trim().parse::<u16>().unwrap();
         let builds = tempfile::tempdir().unwrap();
-        let aur = AurClient::new(format!("file://{}", root.path().display())).unwrap();
+        let aur = AurClient::new(format!("http://127.0.0.1:{port}")).unwrap();
         let pkg = package("fixture");
         let dest = clone_if_needed(&aur, &pkg, builds.path(), None).unwrap();
         commit(&remote, "version two");
+        git(&remote, &["update-server-info"]);
         clone_if_needed(&aur, &pkg, builds.path(), None).unwrap();
         assert_eq!(
             std::fs::read_to_string(dest.join("PKGBUILD")).unwrap(),
@@ -1576,6 +1693,7 @@ mod tests {
         );
         commit(&dest, "local commit");
         commit(&remote, "version three");
+        git(&remote, &["update-server-info"]);
         assert!(clone_if_needed(&aur, &pkg, builds.path(), None).is_err());
         assert_eq!(
             std::fs::read_to_string(dest.join("PKGBUILD")).unwrap(),

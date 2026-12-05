@@ -6,13 +6,16 @@ use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
 pub const HELPER: &str = "/usr/local/libexec/archon-install-helper";
+pub const TRANSPORT_VERSION: &str = "archon-install-transport 1";
 pub const MAGIC: &[u8; 8] = b"ARCHON1\n";
 pub const MAX_PACKAGES: u32 = 128;
 pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -20,6 +23,46 @@ pub const MAX_SIGNATURE_BYTES: u64 = 1024 * 1024;
 const MAX_TRANSACTION_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const DISK_RESERVE: u64 = 256 * 1024 * 1024;
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The install data channel uses the Linux abstract socket namespace.
+pub fn transport_address(nonce: &str) -> Result<SocketAddr> {
+    ensure!(
+        nonce.len() == 36
+            && nonce.bytes().enumerate().all(|(idx, byte)| {
+                if matches!(idx, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            }),
+        "invalid package transport nonce"
+    );
+    Ok(SocketAddr::from_abstract_name(format!(
+        "archon-install-{nonce}"
+    ))?)
+}
+
+pub fn verify_transport_peer(stream: &UnixStream, uid: u32) -> Result<()> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    ensure!(
+        length as usize == std::mem::size_of::<libc::ucred>() && credentials.uid == uid,
+        "unexpected package transport peer"
+    );
+    Ok(())
+}
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -58,6 +101,14 @@ pub fn check_helper() -> Result<()> {
             ensure!(metadata.is_dir(), "helper parent is not a directory");
         }
     }
+    let probe = std::process::Command::new(path)
+        .arg("--transport-version")
+        .output()
+        .context("cannot query the administrator-installed package helper")?;
+    ensure!(
+        probe.status.success() && probe.stdout == format!("{TRANSPORT_VERSION}\n").as_bytes(),
+        "the package helper needs an update; run `archon setup-helper` with the current companion binary"
+    );
     Ok(())
 }
 
@@ -331,6 +382,20 @@ mod tests {
         }
         bytes
     }
+    #[test]
+    fn abstract_transport_validates_nonce_and_peer() {
+        assert!(transport_address("/tmp/package").is_err());
+        assert!(transport_address("--stdin").is_err());
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let addr = transport_address(id.trim()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        let _client = UnixStream::connect_addr(&addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(verify_transport_peer(&server, uid).is_ok());
+        assert!(verify_transport_peer(&server, uid ^ 1).is_err());
+    }
+
     #[test]
     fn signed_transaction_is_private_and_keeps_adjacent_signature() {
         let root = tempfile::tempdir().unwrap();

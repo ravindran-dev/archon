@@ -1,10 +1,44 @@
+use std::cell::RefCell;
 use std::ffi::CString;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 
 use crate::policy::SandboxPolicy;
+use crate::sources::{MAX_SOURCE_METADATA, create_workspace, download_recipe};
+
+const TASKS_MAX: &str = "1024";
+const CPU_QUOTA: &str = "400%";
+
+/// Configure a newly created monitored cgroup before any child can enter it.
+pub fn limit_build_cgroup(parent: &Path, group: &Path) -> std::io::Result<()> {
+    std::fs::write(parent.join("cgroup.subtree_control"), "+cpu +memory +pids")?;
+    let memory = std::fs::read_to_string("/proc/meminfo")?;
+    let kib = memory
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))
+        .and_then(|line| line.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| std::io::Error::other("cannot determine host memory for build cgroup"))?;
+    std::fs::write(
+        group.join("memory.max"),
+        (kib.saturating_mul(768)).to_string(),
+    )?;
+    std::fs::write(group.join("memory.oom.group"), "1")?;
+    std::fs::write(group.join("memory.swap.max"), "0")?;
+    std::fs::write(group.join("cpu.max"), "400000 100000")?;
+    std::fs::write(group.join("pids.max"), TASKS_MAX)
+}
+
+fn user_scope_available() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    let uid = unsafe { libc::geteuid() };
+    Path::new("/usr/bin/systemd-run").is_file()
+        && std::fs::metadata(format!("/run/user/{uid}/systemd/private"))
+            .is_ok_and(|info| info.file_type().is_socket())
+}
 
 /// Which half of the two-stage build is running. See the crate-level docs
 /// for why the split exists.
@@ -17,10 +51,17 @@ pub enum BuildStage {
 impl BuildStage {
     fn makepkg_args(self) -> &'static [&'static str] {
         match self {
-            // Download + extract + run prepare(); stop before build().
-            BuildStage::Fetch => &["--nobuild", "--noconfirm"],
-            // Reuse the already-extracted $srcdir; run build() + package().
-            BuildStage::Build => &["--noextract", "--noconfirm", "--force"],
+            // Download the static inputs; the real recipe verifies them offline.
+            BuildStage::Fetch => &["--verifysource", "--skipinteg", "--noconfirm"],
+            // Reuse fetched sources and cached VCS revisions, then extract and build.
+            BuildStage::Build => &["--holdver", "--noconfirm", "--force"],
+        }
+    }
+
+    fn timeout(self) -> &'static str {
+        match self {
+            Self::Fetch => "45m",
+            Self::Build => "4h",
         }
     }
 
@@ -35,8 +76,10 @@ pub enum SandboxError {
     BwrapNotFound,
     #[error("refusing to run a build or key import as root; select a non-root build user")]
     RootBuildDenied,
-    #[error("failed to launch bwrap: {0}")]
+    #[error("sandbox I/O failed: {0}")]
     Spawn(#[source] std::io::Error),
+    #[error("cannot prepare network sources: {0}")]
+    SourceMetadata(String),
     #[error("{stage:?} stage failed: makepkg exited with {status}")]
     BuildFailed {
         stage: BuildStage,
@@ -101,6 +144,8 @@ pub struct SandboxRunner {
     run_as: Option<(u32, u32)>,
     join_cgroup: Option<PathBuf>,
     capture_output: bool,
+    use_srcinfo: bool,
+    downloads: RefCell<Option<tempfile::TempDir>>,
 }
 
 impl SandboxRunner {
@@ -111,6 +156,8 @@ impl SandboxRunner {
             run_as: None,
             join_cgroup: None,
             capture_output: false,
+            use_srcinfo: false,
+            downloads: RefCell::new(None),
         }
     }
 
@@ -121,6 +168,19 @@ impl SandboxRunner {
     pub fn capture_output(mut self, yes: bool) -> Self {
         self.capture_output = yes;
         self
+    }
+
+    /// Installed AUR checkouts provide static package-base source metadata.
+    pub fn with_srcinfo(mut self) -> Self {
+        self.use_srcinfo = true;
+        self
+    }
+
+    pub fn source_download_dir(&self) -> Option<PathBuf> {
+        self.downloads
+            .borrow()
+            .as_ref()
+            .map(|workspace| workspace.path().join("sources"))
     }
 
     pub fn with_env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
@@ -174,7 +234,87 @@ impl SandboxRunner {
     pub fn spawn_stage(&self, stage: BuildStage) -> Result<Child, SandboxError> {
         let mut command = vec!["makepkg".into()];
         command.extend(stage.makepkg_args().iter().map(|s| s.to_string()));
-        self.spawn_command(stage, &command)
+        match stage {
+            BuildStage::Fetch => {
+                let Some(recipe) = self.source_recipe()? else {
+                    self.downloads.replace(None);
+                    return Command::new("/usr/bin/true")
+                        .spawn()
+                        .map_err(SandboxError::Spawn);
+                };
+                let workspace =
+                    create_workspace(&recipe, self.run_as).map_err(SandboxError::Spawn)?;
+                let directory = workspace.path();
+                let mut policy = SandboxPolicy::new(directory, true);
+                policy.extra_env.push((
+                    "SRCDEST".into(),
+                    directory.join("sources").display().to_string(),
+                ));
+                let child = self.spawn_policy(policy, &command, stage.timeout(), false, None)?;
+                self.downloads.replace(Some(workspace));
+                Ok(child)
+            }
+            BuildStage::Build => {
+                let downloads = self.downloads.borrow();
+                let source_dir = downloads
+                    .as_ref()
+                    .map(|workspace| workspace.path().join("sources"));
+                let mut policy = SandboxPolicy::new(&self.pkg_dir, false);
+                policy.extra_env.clone_from(&self.extra_env);
+                if let Some(path) = &source_dir {
+                    policy
+                        .extra_env
+                        .push(("SRCDEST".into(), path.display().to_string()));
+                }
+                self.spawn_policy(
+                    policy,
+                    &command,
+                    stage.timeout(),
+                    false,
+                    source_dir.as_deref(),
+                )
+            }
+        }
+    }
+
+    fn source_recipe(&self) -> Result<Option<String>, SandboxError> {
+        let policy = SandboxPolicy::new(&self.pkg_dir, false);
+        let command = if self.use_srcinfo {
+            vec!["/usr/bin/cat".into(), "--".into(), ".SRCINFO".into()]
+        } else {
+            vec!["makepkg".into(), "--printsrcinfo".into()]
+        };
+        let mut child = self.spawn_policy(policy, &command, "60s", true, None)?;
+        let mut metadata = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .expect("metadata stdout is piped")
+            .take(MAX_SOURCE_METADATA + 1)
+            .read_to_end(&mut metadata);
+        if read.is_err() || metadata.len() as u64 > MAX_SOURCE_METADATA {
+            let _ = child.kill();
+        }
+        let status = child.wait().map_err(SandboxError::Spawn)?;
+        read.map_err(SandboxError::Spawn)?;
+        if metadata.len() as u64 > MAX_SOURCE_METADATA {
+            return Err(SandboxError::SourceMetadata(
+                "source metadata exceeds 512 KiB".into(),
+            ));
+        }
+        if !status.success() {
+            let source = if self.use_srcinfo {
+                "reading .SRCINFO"
+            } else {
+                "running makepkg --printsrcinfo offline"
+            };
+            return Err(SandboxError::SourceMetadata(format!(
+                "{source} failed ({status})"
+            )));
+        }
+        let metadata = std::str::from_utf8(&metadata)
+            .map_err(|_| SandboxError::SourceMetadata("source metadata is not UTF-8".into()))?;
+        download_recipe(metadata).map_err(SandboxError::SourceMetadata)
     }
 
     /// Run preparation commands behind the same filesystem and privilege
@@ -184,7 +324,29 @@ impl SandboxRunner {
         stage: BuildStage,
         command: &[String],
     ) -> Result<Child, SandboxError> {
-        if self.run_as.is_some_and(|(uid, _)| uid == 0)
+        self.spawn_with_deadline(stage, command, stage.timeout())
+    }
+
+    fn spawn_with_deadline(
+        &self,
+        stage: BuildStage,
+        command: &[String],
+        deadline: &str,
+    ) -> Result<Child, SandboxError> {
+        let mut policy = SandboxPolicy::new(&self.pkg_dir, stage.allow_network());
+        policy.extra_env.clone_from(&self.extra_env);
+        self.spawn_policy(policy, command, deadline, false, None)
+    }
+
+    fn spawn_policy(
+        &self,
+        policy: SandboxPolicy,
+        command: &[String],
+        deadline: &str,
+        metadata: bool,
+        source_dir: Option<&Path>,
+    ) -> Result<Child, SandboxError> {
+        if self.run_as.is_some_and(|(uid, gid)| uid == 0 || gid == 0)
             || (unsafe { libc::geteuid() } == 0 && self.run_as.is_none())
         {
             return Err(SandboxError::RootBuildDenied);
@@ -192,60 +354,100 @@ impl SandboxRunner {
         if !Self::bwrap_available() {
             return Err(SandboxError::BwrapNotFound);
         }
-        let policy = SandboxPolicy {
-            pkg_dir: self.pkg_dir.clone(),
-            allow_network: stage.allow_network(),
-            extra_env: self.extra_env.clone(),
-        };
-        let args = policy.bwrap_args(command);
-        let mut cmd = Command::new("bwrap");
-        cmd.args(&args);
-        if self.capture_output {
+        // Supervise bwrap from outside the build's PID namespace. When
+        // bwrap dies, its private namespace is torn down with its children.
+        let mut cmd =
+            if self.join_cgroup.is_none() && self.run_as.is_none() && user_scope_available() {
+                let mut scope = Command::new("/usr/bin/systemd-run");
+                scope.args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--expand-environment=no",
+                    "--property=MemoryMax=75%",
+                    "--property=MemorySwapMax=0",
+                    "--property=OOMPolicy=kill",
+                    &format!("--property=TasksMax={TASKS_MAX}"),
+                    &format!("--property=CPUQuota={CPU_QUOTA}"),
+                    "/usr/bin/timeout",
+                ]);
+                scope
+            } else {
+                Command::new("/usr/bin/timeout")
+            };
+        cmd.args([
+            "--foreground",
+            "--verbose",
+            "--kill-after=10s",
+            deadline,
+            "bwrap",
+        ])
+        .args(policy.bwrap_args_with_sources(command, source_dir));
+        if metadata {
+            cmd.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+        } else if self.capture_output {
             cmd.stdout(std::process::Stdio::piped());
             cmd.stderr(std::process::Stdio::piped());
         }
-        if self.join_cgroup.is_some() || self.run_as.is_some() {
-            // Precompute everything the closure needs *before* fork: a
-            // pre_exec closure runs in the forked child before exec, where
-            // only async-signal-safe calls are permitted (raw syscalls, no
-            // heap allocation) — so the CString must already exist, just
-            // captured by the closure, not built inside it.
-            let cgroup_procs_path = self
-                .join_cgroup
-                .as_ref()
-                .map(|dir| cgroup_procs_cstring(dir));
-            let run_as = self.run_as;
-            unsafe {
-                cmd.pre_exec(move || {
-                    // Join the cgroup first, while still root if we are —
-                    // must happen before bwrap runs (see join_cgroup's
-                    // doc comment for the race this closes), and before
-                    // any privilege drop below (an unprivileged uid may
-                    // lack permission to write another cgroup's procs).
-                    if let Some(path) = &cgroup_procs_path {
-                        join_cgroup_raw(path)?;
+        // Precompute everything the closure needs *before* fork: a
+        // pre_exec closure runs in the forked child before exec, where
+        // only async-signal-safe calls are permitted (raw syscalls, no
+        // heap allocation) — so the CString must already exist, just
+        // captured by the closure, not built inside it.
+        let cgroup_procs_path = self
+            .join_cgroup
+            .as_ref()
+            .map(|dir| cgroup_procs_cstring(dir));
+        let run_as = self.run_as;
+        unsafe {
+            cmd.pre_exec(move || {
+                // Join the cgroup first, while still root if we are —
+                // must happen before bwrap runs (see join_cgroup's
+                // doc comment for the race this closes), and before
+                // any privilege drop below (an unprivileged uid may
+                // lack permission to write another cgroup's procs).
+                if let Some(path) = &cgroup_procs_path {
+                    join_cgroup_raw(path)?;
+                }
+                // `Command::uid`/`gid` alone would leave root's
+                // supplementary groups attached to the child;
+                // `Command::groups` (which would clear them) is still
+                // unstable, so the whole drop is done here instead, in
+                // the only safe order: groups, then gid, then uid —
+                // dropping uid first would leave us without permission
+                // to change the others.
+                if let Some((uid, gid)) = run_as {
+                    if libc::setgroups(1, &gid as *const u32) != 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
-                    // `Command::uid`/`gid` alone would leave root's
-                    // supplementary groups attached to the child;
-                    // `Command::groups` (which would clear them) is still
-                    // unstable, so the whole drop is done here instead, in
-                    // the only safe order: groups, then gid, then uid —
-                    // dropping uid first would leave us without permission
-                    // to change the others.
-                    if let Some((uid, gid)) = run_as {
-                        if libc::setgroups(1, &gid as *const u32) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::setgid(gid) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
-                        if libc::setuid(uid) != 0 {
-                            return Err(std::io::Error::last_os_error());
-                        }
+                    if libc::setgid(gid) != 0 {
+                        return Err(std::io::Error::last_os_error());
                     }
-                    Ok(())
-                });
-            }
+                    if libc::setuid(uid) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                for (resource, ceiling) in [
+                    (libc::RLIMIT_CORE, 0),
+                    (libc::RLIMIT_FSIZE, 64_u128 * 1024 * 1024 * 1024),
+                ] {
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    if libc::getrlimit(resource, &mut limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let ceiling = ceiling.min(u128::from(libc::rlim_t::MAX)) as libc::rlim_t;
+                    limit.rlim_cur = limit.rlim_cur.min(ceiling);
+                    limit.rlim_max = limit.rlim_max.min(ceiling);
+                    if libc::setrlimit(resource, &limit) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
         cmd.spawn().map_err(SandboxError::Spawn)
     }
@@ -304,7 +506,7 @@ mod tests {
     fn fetch_stage_flags() {
         assert_eq!(
             BuildStage::Fetch.makepkg_args(),
-            &["--nobuild", "--noconfirm"]
+            &["--verifysource", "--skipinteg", "--noconfirm"]
         );
         assert!(BuildStage::Fetch.allow_network());
     }
@@ -313,9 +515,57 @@ mod tests {
     fn build_stage_flags() {
         assert_eq!(
             BuildStage::Build.makepkg_args(),
-            &["--noextract", "--noconfirm", "--force"]
+            &["--holdver", "--noconfirm", "--force"]
         );
         assert!(!BuildStage::Build.allow_network());
+    }
+
+    #[test]
+    fn real_deadline_cleans_up_sandbox_descendants() {
+        if !SandboxRunner::bwrap_available() || unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let child = SandboxRunner::new(env!("CARGO_MANIFEST_DIR"))
+            .capture_output(true)
+            .spawn_with_deadline(
+                BuildStage::Build,
+                &["/bin/sh".into(), "-c".into(), "sleep 30 & wait".into()],
+                "1s",
+            )
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(124), "{output:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn real_user_scope_has_aggregate_resource_limits() {
+        if !SandboxRunner::bwrap_available()
+            || unsafe { libc::geteuid() } == 0
+            || !user_scope_available()
+        {
+            return;
+        }
+        let child = SandboxRunner::new(env!("CARGO_MANIFEST_DIR"))
+            .capture_output(true)
+            .spawn_command(
+                BuildStage::Build,
+                &[
+                    "/bin/sh".into(),
+                    "-ec".into(),
+                    r#"group=$(cut -d: -f3 /proc/self/cgroup)
+                    cd "/sys/fs/cgroup$group"
+                    test "$(cat pids.max)" = 1024
+                    test "$(cat memory.swap.max)" = 0
+                    test "$(cat cpu.max)" = '400000 100000'
+                    test "$(cat memory.max)" -gt 0"#
+                        .into(),
+                ],
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]

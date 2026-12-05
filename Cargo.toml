@@ -48,7 +48,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 tar = "0.4"
 flate2 = "1"
 zstd = "0.13"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 aya = "0.14"
 aya-log = "0.3"
 log = "0.4"

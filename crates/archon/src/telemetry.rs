@@ -126,7 +126,7 @@ impl FetchMonitor {
             return None;
         }
         let dir = dir.to_owned();
-        let mut previous = files(&dir);
+        let mut previous = HashMap::<(u64, u64), (u64, String)>::new();
         let (stop, rx) = mpsc::channel();
         let thread = std::thread::spawn(move || {
             let mut total = 0u64;

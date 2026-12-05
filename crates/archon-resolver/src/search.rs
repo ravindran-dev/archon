@@ -1,30 +1,33 @@
 //! Iterative backtracking with branch-local state and shared provider caches.
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use archon_types::{Dependency, PackageMeta, PackageSource, VersionBackend, VersionCompareError};
 
 use crate::{
-    InstallPlan, ResolveError, Resolver, TARGET, build_plan, note_requirer, package_conflict,
-    try_satisfy,
+    InstallPlan, ResolveError, Resolver, TARGET, build_plan, check_selected_version, note_requirer,
+    package_conflict,
 };
 
 #[derive(Clone)]
 enum Task {
     Need(Dependency, String),
-    Select(Dependency, String, Box<PackageMeta>),
+    Select(Dependency, String, Arc<PackageMeta>),
 }
 
 #[derive(Clone, Default)]
 struct State {
     queue: VecDeque<Task>,
-    resolved: HashMap<String, PackageMeta>,
+    resolved: HashMap<String, Arc<PackageMeta>>,
+    capabilities: HashMap<String, BTreeSet<String>>,
+    conflicts: HashMap<String, BTreeSet<String>>,
     requirers: HashMap<String, Vec<(String, String)>>,
 }
 
 #[derive(Default)]
 struct Cache {
-    exact: HashMap<(usize, String), Vec<PackageMeta>>,
-    provides: HashMap<(usize, String), Vec<PackageMeta>>,
+    exact: HashMap<(usize, String), Vec<Arc<PackageMeta>>>,
+    provides: HashMap<(usize, String), Vec<Arc<PackageMeta>>>,
 }
 
 fn validate(meta: &PackageMeta, backend: VersionBackend) -> Result<(), ResolveError> {
@@ -69,7 +72,7 @@ impl Cache {
         resolver: &Resolver<'_>,
         dep: &Dependency,
         state: &State,
-    ) -> Result<Vec<PackageMeta>, ResolveError> {
+    ) -> Result<Vec<Arc<PackageMeta>>, ResolveError> {
         if let Some(cached) = self.exact.get(&(0, dep.name.clone())) {
             let mut matches = Vec::new();
             for meta in cached {
@@ -106,17 +109,17 @@ impl Cache {
                 for meta in results {
                     validate(&meta, resolver.backend)?;
                     if let Some(entries) = self.exact.get_mut(&(tier, meta.name.clone())) {
-                        entries.push(meta);
+                        entries.push(Arc::new(meta));
                     }
                 }
             }
             let exact = self
                 .exact
                 .get(&(tier, dep.name.clone()))
-                .cloned()
+                .map(Vec::as_slice)
                 .unwrap_or_default();
             let mut matches = Vec::new();
-            for meta in &exact {
+            for meta in exact {
                 if meta.satisfies(dep)? {
                     matches.push(meta.clone());
                 }
@@ -134,7 +137,7 @@ impl Cache {
                 for candidate in &candidates {
                     validate(candidate, resolver.backend)?;
                 }
-                entry.insert(candidates);
+                entry.insert(candidates.into_iter().map(Arc::new).collect());
             }
             for meta in self
                 .provides
@@ -188,7 +191,7 @@ fn select(
     state: &mut State,
     dep: Dependency,
     requirer: String,
-    meta: PackageMeta,
+    meta: Arc<PackageMeta>,
 ) -> Result<(), ResolveError> {
     if let Some(existing) = state.resolved.get(&meta.name) {
         if existing == &meta {
@@ -202,18 +205,46 @@ fn select(
             .cloned()
             .unwrap_or((TARGET.into(), meta.name.clone()));
         return Err(ResolveError::VersionConflict {
-            name: meta.name,
+            name: meta.name.clone(),
             first_requirer,
             first_constraint,
             second_requirer: requirer,
             second_constraint: dep.to_string(),
         });
     }
-    let mut existing: Vec<_> = state.resolved.values().collect();
-    existing.sort_by(|a, b| a.name.cmp(&b.name));
-    for other in existing {
-        if let Some(error) = package_conflict(&meta, other)? {
+    // Compare only against packages that provide a conflicting name or
+    // declare a conflict against a capability this candidate supplies.
+    let capabilities = std::iter::once(&meta.name).chain(meta.provides.iter().map(|p| &p.name));
+    let affected: BTreeSet<_> = meta
+        .conflicts
+        .iter()
+        .filter_map(|conflict| state.capabilities.get(&conflict.name))
+        .chain(
+            capabilities
+                .clone()
+                .filter_map(|name| state.conflicts.get(name)),
+        )
+        .flatten()
+        .collect();
+    for package in affected {
+        if let Some(error) = package_conflict(&meta, &state.resolved[package])? {
             return Err(error);
+        }
+    }
+    for name in capabilities {
+        state
+            .capabilities
+            .entry(name.clone())
+            .or_default()
+            .insert(meta.name.clone());
+    }
+    for conflict in &meta.conflicts {
+        if conflict.name != meta.name {
+            state
+                .conflicts
+                .entry(conflict.name.clone())
+                .or_default()
+                .insert(meta.name.clone());
         }
     }
     note_requirer(&mut state.requirers, &meta.name, &requirer, &dep);
@@ -276,18 +307,22 @@ pub(super) fn resolve(
                         {
                             existing_choices.push(exact.clone());
                         } else {
-                            for meta in state.resolved.values() {
-                                if meta.satisfies(&dep)? {
-                                    existing_choices.push(meta.clone());
+                            if let Some(names) = state.capabilities.get(&dep.name) {
+                                for name in names {
+                                    let meta = &state.resolved[name];
+                                    if meta.satisfies(&dep)? {
+                                        existing_choices.push(Arc::clone(meta));
+                                    }
                                 }
                             }
-                            existing_choices.sort_by(|a, b| a.name.cmp(&b.name));
                         }
                         let candidates = if existing_choices.is_empty() {
-                            if try_satisfy(&state.resolved, &mut state.requirers, &dep, &requirer)?
-                            {
-                                continue;
-                            }
+                            check_selected_version(
+                                &state.resolved,
+                                &state.requirers,
+                                &dep,
+                                &requirer,
+                            )?;
                             cache.candidates(resolver, &dep, &state).map_err(
                                 |error| match error {
                                     ResolveError::NotFound { name, .. } => ResolveError::NotFound {
@@ -316,7 +351,7 @@ pub(super) fn resolve(
                             alternative.queue.push_front(Task::Select(
                                 dep.clone(),
                                 requirer.clone(),
-                                Box::new(meta.clone()),
+                                Arc::clone(meta),
                             ));
                             branches.push(alternative);
                         }
@@ -324,10 +359,10 @@ pub(super) fn resolve(
                             select(&mut state, dep, requirer, meta)?;
                         }
                     }
-                    Task::Select(dep, requirer, meta) => select(&mut state, dep, requirer, *meta)?,
+                    Task::Select(dep, requirer, meta) => select(&mut state, dep, requirer, meta)?,
                 }
             }
-            build_plan(state.resolved.clone(), &state.requirers)
+            build_plan(&state.resolved, &state.requirers)
         })();
         match result {
             Ok(plan) => return Ok(plan),

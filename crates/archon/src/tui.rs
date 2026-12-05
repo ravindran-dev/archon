@@ -70,7 +70,6 @@ struct Theme {
 
 impl Theme {
     fn current() -> Self {
-        use ratatui::style::Stylize;
         let color = |tone| {
             if crate::color::allows_color() {
                 Style::new().fg(tone)

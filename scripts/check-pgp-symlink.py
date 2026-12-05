@@ -5,11 +5,12 @@ Invokes the actual production helper as the current user, with a fake gpg.
 Exit 1 means the symlink target was modified; no root or network is used.
 """
 import os
-import json
 from pathlib import Path
 import stat
 import subprocess
 import tempfile
+
+import cargo_artifacts
 
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='archon-pgp-audit-') as tmp:
@@ -30,10 +31,8 @@ with tempfile.TemporaryDirectory(prefix='archon-pgp-audit-') as tmp:
     driver = work / 'driver.rs'
     driver.write_text('#[path = ' + repr(str(root / 'crates/archon/src/pgp.rs')).replace("'", '"') + ']\nmod pgp;\nfn main() { pgp::import_build_keys(std::path::Path::new(&std::env::args().nth(1).unwrap())); }\n')
     binary = work / 'probe'
-    command = ['rustc', '--edition=2024', str(driver), '-o', str(binary), '-L', 'dependency=' + str(root / 'target/debug/deps')]
-    for name in ['archon_sandbox']:
-        libraries = list((root / 'target/debug/deps').glob('lib' + name + '-*.rlib'))
-        command += ['--extern', name + '=' + str(max(libraries, key=lambda p: p.stat().st_mtime))]
+    flags = cargo_artifacts.flags(root, ['archon_sandbox'])
+    command = ['rustc', '--edition=2024', str(driver), '-o', str(binary), *flags]
     subprocess.run(command, check=True)
     before = stat.S_IMODE(target.stat().st_mode)
     env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], PGP_AUDIT_LOG=str(work / 'calls'))

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+import cargo_artifacts
+
 root = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory(prefix='archon-pgp-sandbox-') as tmp:
     work = Path(tmp)
@@ -23,10 +25,9 @@ with open(os.environ['FIXTURE_CALLS'], 'a') as f: f.write(json.dumps(sys.argv[1:
     source = root / 'crates/archon/src/pgp.rs'
     driver = work / 'main.rs'
     driver.write_text('#[path = ' + json.dumps(str(source)) + '] mod pgp;\nfn main() { pgp::import_build_keys(std::path::Path::new(&std::env::args().nth(1).unwrap())); }')
-    deps = root / 'target/debug/deps'
-    lib = max(deps.glob('libarchon_sandbox-*.rlib'), key=lambda p: p.stat().st_mtime)
+    flags = cargo_artifacts.flags(root, ['archon_sandbox'])
     binary = work / 'probe'
-    subprocess.run(['rustc', '--edition=2024', str(driver), '-L', f'dependency={deps}', '--extern', f'archon_sandbox={lib}', '-o', str(binary)], check=True)
+    subprocess.run(['rustc', '--edition=2024', str(driver), *flags, '-o', str(binary)], check=True)
     package = work / 'package'
     package.mkdir()
     fingerprint = 'E1096BCBFF6D418796DE78515384CE82BA52C83A'

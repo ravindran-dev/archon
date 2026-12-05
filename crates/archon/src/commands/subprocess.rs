@@ -6,6 +6,7 @@
 //! whether the caller is doing a plain blocking `wait()` or an
 //! interleaved poll loop (the eBPF monitor's `try_wait()` loop).
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Child, ExitStatus};
@@ -17,9 +18,10 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 const OUTPUT_TAIL_LIMIT: usize = 256 * 1024;
+const PROGRESS_TAIL_LIMIT: usize = 4096;
 
 struct CapturedOutput {
-    tail: Vec<u8>,
+    tail: VecDeque<u8>,
     last_output: Instant,
     bytes: u64,
     read_error: Option<String>,
@@ -29,15 +31,21 @@ impl CapturedOutput {
     fn append(&mut self, chunk: &[u8]) {
         self.bytes += chunk.len() as u64;
         self.last_output = Instant::now();
-        self.tail.extend_from_slice(chunk);
-        if self.tail.len() > OUTPUT_TAIL_LIMIT {
-            self.tail.drain(..self.tail.len() - OUTPUT_TAIL_LIMIT);
-        }
+        let chunk = &chunk[chunk.len().saturating_sub(OUTPUT_TAIL_LIMIT)..];
+        let excess = (self.tail.len() + chunk.len()).saturating_sub(OUTPUT_TAIL_LIMIT);
+        self.tail.drain(..excess);
+        self.tail.extend(chunk.iter().copied());
     }
 
     fn message(&self, label: &str) -> String {
         let quiet = self.last_output.elapsed().as_secs();
-        let tail = String::from_utf8_lossy(&self.tail);
+        let tail: Vec<_> = self
+            .tail
+            .iter()
+            .skip(self.tail.len().saturating_sub(PROGRESS_TAIL_LIMIT))
+            .copied()
+            .collect();
+        let tail = String::from_utf8_lossy(&tail);
         let last = tail
             .split(['\n', '\r'])
             .rev()
@@ -139,7 +147,7 @@ impl OutputCapture {
     /// or `Command::stdout/stderr(Stdio::piped())` directly).
     pub fn start(child: &mut Child) -> Self {
         let buf = Arc::new(Mutex::new(CapturedOutput {
-            tail: Vec::new(),
+            tail: VecDeque::new(),
             last_output: Instant::now(),
             bytes: 0,
             read_error: None,
@@ -180,8 +188,10 @@ impl OutputCapture {
         child: &mut Child,
         spinner: &crate::spinner::Spinner,
         label: &str,
+        mut check: impl FnMut() -> Result<()>,
     ) -> Result<ExitStatus> {
         loop {
+            check()?;
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
@@ -201,11 +211,11 @@ impl OutputCapture {
         if let Some(h) = self.stderr_handle.take() {
             let _ = h.join();
         }
-        let output = self.buf.lock().unwrap();
+        let mut output = self.buf.lock().unwrap();
         if let Some(error) = &output.read_error {
             anyhow::bail!("failed to capture subprocess output: {error}");
         }
-        Ok(String::from_utf8_lossy(&output.tail).into_owned())
+        Ok(String::from_utf8_lossy(output.tail.make_contiguous()).into_owned())
     }
 }
 
@@ -248,7 +258,9 @@ impl Drop for ManagedChild {
 pub fn print_if_nonempty(output: &str) {
     let trimmed = output.trim_end();
     if !trimmed.is_empty() {
-        println!("{trimmed}");
+        for line in trimmed.lines() {
+            println!("{}", crate::ui::terminal_text(line));
+        }
     }
 }
 
@@ -298,7 +310,7 @@ mod tests {
     #[test]
     fn noisy_builds_keep_a_bounded_tail_and_total_activity() {
         let mut output = CapturedOutput {
-            tail: Vec::new(),
+            tail: VecDeque::new(),
             bytes: 0,
             last_output: Instant::now(),
             read_error: None,
@@ -317,7 +329,7 @@ mod tests {
     #[test]
     fn progress_removes_terminal_escape_sequences() {
         let mut output = CapturedOutput {
-            tail: Vec::new(),
+            tail: VecDeque::new(),
             bytes: 0,
             last_output: Instant::now(),
             read_error: None,

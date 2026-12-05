@@ -10,7 +10,6 @@
 //! version?) and the same plan/confirm UX `install` uses, so removing
 //! feels consistent with installing rather than bolted on.
 
-use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -65,15 +64,7 @@ pub fn run(packages: &[String], dry_run: bool, yes: bool) -> Result<()> {
 
     let spinner = Spinner::start(format!("Checking {}", packages.join(", ")));
     let local_dir = install::local_dir();
-    let loaded = if unsafe { libc::geteuid() } == 0 {
-        archon_repo::LocalDb::load(Path::new(&local_dir))
-    } else {
-        archon_repo::LocalDb::load_cached(
-            Path::new(&local_dir),
-            &install::cache_dir().join("local-db.json"),
-        )
-    };
-    let local_db = match loaded
+    let local_db = match install::load_local_metadata()
         .with_context(|| format!("failed to read the local package database at {local_dir}"))
     {
         Ok(v) => v,

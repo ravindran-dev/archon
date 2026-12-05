@@ -187,6 +187,26 @@ exec(compile(source,sys.argv[1],'exec'),{'__name__':'__main__'})
         self.assertEqual(error.exception.code, "native_locked")
         self.assertEqual(calls, [("write", "nonblocking")])
 
+    def test_fedora_lock_binding_falls_back_to_native_nonblocking_write(self):
+        calls = []
+
+        def lock(*args):
+            calls.append(args)
+            if args:
+                raise TypeError("SWIG does not resolve the enum parameters")
+            return False
+
+        sack = NS(create_repos_from_system_configuration=lambda: None,
+                  load_repos=lambda: self.fail("must not load while locked"))
+        base = NS(load_config=lambda: None, setup=lambda: None,
+                  get_repo_sack=lambda: sack, lock_system_repo=lock)
+        lib = NS(base=NS(Base=lambda: base),
+                 utils=NS(LockAccess_WRITE=1, LockAccess_READ=0, LockBlocking_NON_BLOCKING=0))
+        with self.assertRaises(bridge.BridgeError) as error:
+            bridge.resolve(lib, {"operation": "upgrade", "packages": []}, write=True)
+        self.assertEqual(error.exception.code, "native_locked")
+        self.assertEqual(calls, [(1, 0), ()])
+
     def test_plan_preserves_dependency_reason_epoch_replacements_and_sizes(self):
         def package(name, version, installed):
             return NS(get_name=lambda: name, get_evr=lambda: version,

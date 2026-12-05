@@ -145,22 +145,21 @@ Sources: `commands/install.rs:698`, `commands/install.rs:1074`,
 
 ### 2. A clean monitoring report does not establish complete observation
 
-The eBPF ring-buffer reservation failure simply returns. Despite its comment,
-there is no dropped-event counter in `BuildReport`; `is_clean` checks only that
-some events were captured and none were flagged. Partial observation can thus
-meet the current clean-report condition.
+The monitor now counts attempts in the kernel and compares them with
+decoded ring records. A report with known loss blocks installation.
+This accounting applies to the configured probes.
 
 The probes cover only execve, openat, and IPv4 connect. They do not cover every
 execution, filesystem mutation, or network operation. The path policy uses a
 lexical prefix without resolving cwd, openat directory descriptors, symlinks,
 or parent traversal. Empty path reads are accepted without a violation. Tool
 allowlisting by basename and declared-source IPs are heuristics, not package
-trust decisions. Fetch runs recipe code with network access; Build's network
-namespace does not restrict Fetch.
+trust decisions. Source downloads use a generated recipe in a separate
+workspace, and the package recipe evaluates offline.
 
-Add explicit observation-health status, loss/read-error counters, compatible
-kernel/architecture checks, and fail-closed handling for incomplete capture.
-Test buffer saturation and bypass cases on real kernels. Use sandbox isolation
+Continue tracking probe-read failures and validate kernel and architecture
+compatibility. A real Arch VM exercised buffer saturation and fail-closed
+handling. Broader coverage requires more kernel validation. Use sandbox isolation
 as the enforcement boundary and describe the report as evidence about captured
 behavior, not proof that package contents or future install scripts are safe.
 
@@ -223,15 +222,16 @@ Sources: `archon/src/main.rs:31`, `commands/install.rs:270`,
 
 ### 6. Bound resources and concurrent work
 
-Build stdout/stderr is collected with unbounded `read_to_end`; there is no build
-time/CPU/memory/process/disk policy. A cgroup used for observation does not by
-itself impose resource limits. Builds share cache directories, and cache
-writes use a predictable `.tmp` filename. Cache fingerprints use second-level
-mtime, so cache correctness/concurrency should be revisited.
+The AUR build keeps a bounded output tail and enforces per-command deadlines
+and per-file write limits. Systemd user scopes and monitored cgroups add
+aggregate CPU, memory and task ceilings. Per-base locks protect shared build
+directories.
 
-Add bounded persistent logs, timeouts, cancellation and process-tree cleanup,
-resource limits, per-base locks, unique atomic cache writes, and transaction
-preflight checks before the first system mutation.
+The build samples the checkout and source staging against an aggregate
+disk budget and checks again before using artifacts. Kernel-enforced disk
+quotas and a cgroup fallback for unprivileged builds without a systemd user
+manager remain open. Validate cleanup for interrupted and
+concurrent builds.
 
 Sources: `commands/subprocess.rs`, `archon-repo/src/cache.rs`,
 `commands/install.rs:785`, `archon-sandbox/src/runner.rs`.

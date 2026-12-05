@@ -1,3 +1,133 @@
+# Security and runtime audit — 2026-12-05
+
+## Findings fixed in this audit
+
+| Finding | Change |
+|---|---|
+| The workspace lockfile matched published security advisories in TLS, certificate trust, SQLite, and other dependencies. It also included an unmaintained macro crate. | Updated affected dependencies and rescanned the workspace and separate eBPF lockfiles. The rescan reported zero matching advisories. Dependency scanning does not validate application code or the embedded eBPF binary. |
+| AUR responses and sync databases could grow memory usage without explicit limits. Sync DB parsing buffered the complete compressed and decompressed archive. | Bounded AUR responses to 32 MiB and streamed sync databases with a 256 MiB uncompressed archive limit, a 1 MiB description limit, and a bounded Zstandard window. |
+| Repository-derived package names could reach pacman's option parser. | The official install command places the package list after the option terminator. Pacman still applies its native signature and transaction policy. |
+| Build locks opened paths before checking their type. A special file could block before the check. | Build locks only open directories and reject symlinks at the directory being locked. |
+| Repeated progress updates scanned the full retained build-output tail, and failure output could contain raw terminal controls. | Build logging keeps a bounded ring, reads only the last 4 KiB for progress and sanitizes displayed failure output. |
+| Help and journal views swallowed Ctrl+C while a native transaction was running. | The dashboard forwards Ctrl+C to the native terminal from either view. A terminal fixture verified delivery. |
+| Several verification scripts assumed Cargo stored rlibs in `target/debug/deps`. | The resolver benchmark, version parity checker, PGP probes and archive fixtures now use compiler artifact paths reported by Cargo. |
+
+## Verification and timings
+
+- 294 locked workspace tests passed, including the real benign Arch build.
+  Strict Clippy and rustfmt passed, along with the Fedora bridge fixtures,
+  release-evidence checks, PGP probes, 14 handoff scenarios and the sealed
+  archive test using pacman.
+- Real unprivileged sandbox demos completed in temporary directories. The
+  host marker checks passed without installing any built archives.
+- An isolated signed Flatpak repository passed native install, update,
+  removal, cancellation, stale-plan rejection and signature enforcement.
+- The pacman version comparison matched all 900 test pairs. Native dpkg was
+  unavailable locally. The mock dpkg regression verified mismatch handling.
+- The release resolver benchmark spent about 270 ms loading the native
+  databases, then 0.14–2.34 ms per official-only plan. This points to metadata
+  load as the dominant cold planning cost on this machine. It excludes network
+  requests.
+- Two benign builds per binary took 3.86–4.47 seconds on the previous build and
+  4.07–4.46 seconds on the audited build. This sample showed no clear wall-clock
+  gain. Fetching, compiling and packaging can dominate real AUR builds.
+
+## Follow-up safeguards
+
+- AUR Git, key import and source verification use a reduced filesystem mount
+  list. Source extraction and recipe preparation now run during offline build.
+- A sandbox supervisor enforces per-command deadlines. Child processes inherit
+  file-size and core-dump limits.
+- Prepared native transactions stay non-replayable after a recorded commit
+  checkpoint even when a late bridge error reports `uncertain: false`.
+- Follow-up validation passed 297 workspace tests, 14 AUR handoff fixtures,
+  13 Fedora bridge fixtures and four release-evidence checks. Real Arch builds
+  verified source signature acceptance and rejection, offline preparation,
+  and sandbox termination with a live descendant.
+
+## Source isolation and resource controls
+
+- The networked source downloader evaluates a generated recipe from static
+  AUR declarations or from an offline local metadata pass. The real recipe
+  evaluates and verifies its sources offline. Live Arch builds exercised a
+  signed HTTP input, a Git input, and signature rejection.
+- Systemd user scopes and monitored cgroups cap the process tree at four CPU
+  cores, 1,024 tasks and 75% of host memory with swap disabled. Per-file write
+  limits and deadlines also apply to systems without a systemd user manager.
+- Each build gets separate source staging. A forced rebuild may download the
+  same sources again. Recipes that require network access or unsupported
+  transports need adaptation.
+
+## Privileged Arch validation
+
+The Arch QEMU/KVM guest ran the real receiver under sudo, accepted a trusted
+signed package and rejected a detached signature for different bytes. An
+authenticated Unix socket now carries the package bytes while sudo and pacman
+use the terminal for prompts. Run `archon setup-helper` with the current
+companion binary before using the new CLI.
+
+The same guest captured real eBPF events for an unprivileged build. It also
+exposed false positives from bubblewrap's mount placeholders. The corrected
+report passed the benign probe and flagged a deliberately unexpected
+executable. The reproducible guest probe is
+`scripts/arch-vm-validation.py`; run it in a disposable Arch VM provisioned
+with the makepkg toolchain, bubblewrap, GnuPG and a sudo-enabled build user.
+
+## Fedora reboot recovery
+
+A Fedora 44 QEMU/KVM guest passed signed installation and upgrade, native
+resolution failure, unsigned RPM rejection, low-disk refusal, and interruption
+during an RPM commit. After reboot, Archon reported the interrupted transaction
+as `uncertain` and rejected replay. This run exposed a Fedora 44 SWIG binding
+defect in explicit native lock calls. The adapter now uses the native
+nonblocking write default when those arguments are unavailable, with native
+read locking during plan resolution.
+
+The updated Rust workspace passed 306 tests, strict Clippy and the locked
+release build. The AUR handoff and Fedora adapter fixtures passed 14 scenarios
+each.
+
+## Build accounting and interrupted Arch installs
+
+- Arch build monitoring compares kernel-side per-CPU event totals against
+  decoded ring records. A report with any loss blocks installation and stores
+  the final totals in SQLite. A live Arch VM overflowed the ring and reported
+  254,018 lost events.
+- The build observes allocated blocks across the checkout and fetched-source
+  directory. The default aggregate budget is 32 GiB and can be set with
+  `ARCHON_BUILD_DISK_MIB`. The runner also checks for a 256 MiB filesystem
+  reserve. A real 5 MiB build budget stopped a build that wrote two separate
+  3 MiB files. This is sampled accounting with a post-stage check, so writes
+  can exceed the budget between observations. Kernel disk quotas still need a
+  dedicated quota-managed filesystem.
+- Arch install journals durably identify each pacman batch before it starts
+  and after it returns. A live VM installed an official dependency, rebooted
+  during the following AUR install scriptlet, and recovered the completed
+  official batch and the uncertain AUR batch. Replay remained blocked. The
+  journal cannot reverse package hooks, scriptlets or filesystem mutations.
+- Debian 13, Ubuntu 24.04, openSUSE Leap 16.1, Alpine 3.25 and Gentoo passed
+  live VM smoke tests for CLI preview, native installation and removal,
+  and missing-package failure. Gentoo also exposed a parser bug with
+  single-quoted os-release fields, now covered by a regression test.
+  NixOS and Void image downloads timed out before VM testing.
+
+## Production blockers still open
+
+- Aggregate disk quotas and a cgroup fallback for unprivileged builds without
+  a systemd user manager remain open. The offline build still reads host
+  toolchain and dependency paths, and the cached checkout and key import have
+  separate networked paths. Sealed archive handoff can consume substantial
+  memory for large split-package installations.
+- eBPF coverage is limited to the configured probes. More kernel and
+  syscall coverage remains open.
+- Arch installation still spans separate official and AUR transactions.
+  Atomic rollback requires a snapshot or an equivalent storage boundary.
+  The journal provides recovery state for inspection. The smoke-tested
+  distributions still need all release-evidence scenarios.
+- The latest published standalone `main` passed the six-distro CI matrix.
+  That result covers the published commit, while this audit's additional
+  changes were checked locally.
+
 # Reliability review — 2026-10-31
 
 This review covers the installation, source/build, cache and monitor-storage
@@ -59,9 +189,9 @@ Reproduce core checks:
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
-cargo build --release --locked --bins
-ARCHON_AUDIT_DEPS="$PWD/target/release/deps" python3 scripts/repro-aur-install.py --direct
-ARCHON_AUDIT_DEPS="$PWD/target/release/deps" python3 scripts/check-archive-snapshot.py
+cargo build --release --locked --bins --message-format=json > /tmp/archon-release-artifacts.jsonl
+ARCHON_AUDIT_ARTIFACTS=/tmp/archon-release-artifacts.jsonl python3 scripts/repro-aur-install.py --direct
+ARCHON_AUDIT_ARTIFACTS=/tmp/archon-release-artifacts.jsonl python3 scripts/check-archive-snapshot.py
 ARCHON_AUDIT_BIN="$PWD/target/release/archon" python3 scripts/check-live-sandbox.py
 cargo run --release --locked -p archon-monitor --example bench_store
 ```
@@ -85,19 +215,15 @@ interrupt an active transaction.
 
 ## Remaining release limits
 
-Privileged monitoring/UID dropping and an actual receiver-to-pacman install
-were not exercised in this review. A successful source/unit check is not
-proof of those trust boundaries on a real kernel.
-
-The eBPF report still does not establish complete observation: ring-buffer
-loss accounting, broader syscall coverage and kernel/object compatibility
-need further implementation and VM validation. The sandbox is the isolation
+The eBPF report accounts for ring-buffer loss on the configured probes.
+Broader syscall coverage and kernel/object compatibility still need
+further implementation and VM validation. The sandbox is the isolation
 boundary; a clean report is not a guarantee of package safety.
 
 The Arch plan remains advisory rather than a prepared libalpm transaction.
 Custom DBPath/RootDir and per-repository Usage policies, complete installed
 conflict/replacement modeling, AUR recipe/RPC metadata changes, durable recovery
-across official/AUR transactions, and CPU/memory/disk build budgets remain
+across official/AUR transactions, and aggregate disk budgets remain
 larger follow-up work. Makepkg/pacman perform their own final checks, and
 failures stop installation rather than bypassing those checks.
 

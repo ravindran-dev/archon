@@ -24,6 +24,7 @@ pub use plan::{InstallPlan, PlannedPackage};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use archon_types::{Dependency, PackageMeta, PackageProvider};
+use std::sync::Arc;
 
 /// Label used as the "requirer" of packages the user asked for directly.
 pub const TARGET: &str = "target";
@@ -94,30 +95,14 @@ impl<'a> Resolver<'a> {
     }
 }
 
-/// Attempt to satisfy `dep` purely from what's already resolved.
-///
-/// - `Ok(true)`: satisfied by an existing pick (requirer noted).
-/// - `Ok(false)`: nothing resolved yet covers this name — caller must look
-///   it up fresh.
-/// - `Err`: the name is already resolved to a package that does *not*
-///   satisfy `dep` — two requirers want incompatible versions.
-///
-/// Used identically by both BFS phases: Phase A checks against packages
-/// resolved in earlier levels, Phase C rechecks against packages resolved
-/// earlier in the *same* level (since Phase C mutates `resolved` as it
-/// goes), so a single implementation keeps the conflict check honest
-/// regardless of which pass first resolves the conflicting name.
-fn try_satisfy(
-    resolved: &HashMap<String, PackageMeta>,
-    requirers: &mut HashMap<String, Vec<(String, String)>>,
+/// Report a version clash when the selected package with this exact name
+/// failed the requirement and no selected virtual provider satisfies it.
+fn check_selected_version(
+    resolved: &HashMap<String, Arc<PackageMeta>>,
+    requirers: &HashMap<String, Vec<(String, String)>>,
     dep: &Dependency,
     requirer: &str,
-) -> Result<bool, ResolveError> {
-    if let Some(satisfier) = find_satisfier(resolved, dep)? {
-        let name = satisfier.name.clone();
-        note_requirer(requirers, &name, requirer, dep);
-        return Ok(true);
-    }
+) -> Result<(), ResolveError> {
     if let Some(existing) = resolved.get(&dep.name) {
         let (first_req, first_con) = requirers
             .get(&existing.name)
@@ -132,27 +117,7 @@ fn try_satisfy(
             second_constraint: dep.to_string(),
         });
     }
-    Ok(false)
-}
-
-/// A resolved package satisfying `dep`, by name or provides.
-fn find_satisfier<'r>(
-    resolved: &'r HashMap<String, PackageMeta>,
-    dep: &Dependency,
-) -> Result<Option<&'r PackageMeta>, ResolveError> {
-    if let Some(meta) = resolved.get(&dep.name)
-        && dep.is_satisfied_by(&meta.version)?
-    {
-        return Ok(Some(meta));
-    }
-    let mut packages: Vec<_> = resolved.values().collect();
-    packages.sort_by(|a, b| a.name.cmp(&b.name));
-    for meta in packages {
-        if meta.satisfies(dep)? {
-            return Ok(Some(meta));
-        }
-    }
-    Ok(None)
+    Ok(())
 }
 
 fn note_requirer(
@@ -187,7 +152,7 @@ fn package_conflict(
 }
 
 fn build_plan(
-    resolved: HashMap<String, PackageMeta>,
+    resolved: &HashMap<String, Arc<PackageMeta>>,
     requirers: &HashMap<String, Vec<(String, String)>>,
 ) -> Result<InstallPlan, ResolveError> {
     let required_by = |name: &str| -> Vec<String> {
@@ -258,7 +223,7 @@ fn build_plan(
         .filter(|m| !m.is_aur())
         .map(|m| PlannedPackage {
             required_by: required_by(&m.name),
-            meta: m.clone(),
+            meta: m.as_ref().clone(),
         })
         .collect();
     official.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
@@ -267,7 +232,7 @@ fn build_plan(
         .into_iter()
         .map(|name| PlannedPackage {
             required_by: required_by(&name),
-            meta: resolved[&name].clone(),
+            meta: resolved[&name].as_ref().clone(),
         })
         .collect();
 

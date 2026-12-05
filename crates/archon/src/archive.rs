@@ -7,8 +7,10 @@ use std::io::{Seek, SeekFrom};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -172,21 +174,53 @@ impl ArchiveInstaller for RootInstaller {
 /// Only callers that have passed the trusted-path preflight may use this.
 fn send_to_helper(archives: &[PackageArchive]) -> Result<()> {
     let mut command = if unsafe { libc::geteuid() } == 0 {
-        Command::new(crate::handoff::HELPER)
+        let mut command = Command::new(crate::handoff::HELPER);
+        command.env_remove("SUDO_UID");
+        command
     } else {
         let mut command = Command::new("/usr/bin/sudo");
         command.args(["--", crate::handoff::HELPER]);
         command
     };
+    let nonce = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let nonce = nonce.trim();
+    let listener = UnixListener::bind_addr(&crate::handoff::transport_address(nonce)?)?;
+    listener.set_nonblocking(true)?;
     let child = command
-        .stdin(Stdio::piped())
+        .args(["--transport", nonce])
         .spawn()
         .context("cannot launch administrator-installed package helper")?;
     let mut child = crate::commands::subprocess::ManagedChild::new(child);
-    let mut stdin = child.stdin.take().context("helper stdin unavailable")?;
-    let written = PackageArchive::write_transaction(archives, &mut stdin);
-    drop(stdin);
-    written.context("failed to transmit package transaction to helper")?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut channel = loop {
+        match listener.accept() {
+            Ok((channel, _)) => {
+                if crate::handoff::verify_transport_peer(&channel, 0).is_ok() {
+                    break channel;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => {
+                return Err(error).context("cannot accept package helper data connection");
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            bail!(
+                "package helper exited with {status} before receiving archives; update it with `archon setup-helper` if needed"
+            );
+        }
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "timed out waiting for the package helper"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(listener);
+    channel.set_write_timeout(Some(Duration::from_secs(120)))?;
+    PackageArchive::write_transaction(archives, &mut channel)
+        .context("failed to transmit package transaction to helper")?;
+    channel.shutdown(std::net::Shutdown::Write)?;
+    drop(channel);
     let status = child.wait()?;
     if !status.success() {
         bail!("package helper exited with {status}");

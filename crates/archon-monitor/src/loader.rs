@@ -9,9 +9,9 @@
 //! there are no `#[cfg(test)]` cases below — correctness here is verified
 //! by actually loading and attaching against a running kernel.
 
-use aya::Ebpf;
-use aya::maps::{Array as AyaArray, MapData, RingBuf as AyaRingBuf};
+use aya::maps::{Array as AyaArray, MapData, PerCpuArray, RingBuf as AyaRingBuf};
 use aya::programs::TracePoint;
+use aya::{Ebpf, EbpfLoader};
 use aya_log::EbpfLogger;
 
 use archon_monitor_common::SyscallEvent;
@@ -59,7 +59,16 @@ impl Monitor {
     /// matches a real cgroup, which is the target's zero-value before it's
     /// set).
     pub fn load_and_attach(object_bytes: &[u8]) -> Result<Self, MonitorError> {
-        let mut ebpf = Ebpf::load(object_bytes)?;
+        // Keep short compiler bursts from immediately filling the embedded
+        // object's default ring while userspace persists a previous batch.
+        let mut ebpf = EbpfLoader::new()
+            .map_max_entries("EVENTS", 4 * 1024 * 1024)
+            .load(object_bytes)?;
+        // Objects without loss accounting cannot produce a trustworthy report.
+        let counters = ebpf
+            .map("EVENTS_ATTEMPTED")
+            .ok_or(MonitorError::MapNotFound("EVENTS_ATTEMPTED"))?;
+        let _ = PerCpuArray::<_, u64>::try_from(counters)?;
         // Best-effort: routes the eBPF program's debug!/info! calls to the
         // `log` crate (the CLI wires that to env_logger — set RUST_LOG=debug
         // to see them). Never fatal; monitoring works without it.
@@ -107,6 +116,19 @@ impl Monitor {
         let mut target: AyaArray<&mut MapData, u64> = AyaArray::try_from(map)?;
         target.set(0, cgroup_id, 0)?;
         Ok(())
+    }
+
+    pub fn attempted_events(&self) -> Result<u64, MonitorError> {
+        let map = self
+            .ebpf
+            .map("EVENTS_ATTEMPTED")
+            .ok_or(MonitorError::MapNotFound("EVENTS_ATTEMPTED"))?;
+        let counters = PerCpuArray::<_, u64>::try_from(map)?;
+        Ok(counters
+            .get(&0, 0)?
+            .iter()
+            .copied()
+            .fold(0, u64::wrapping_add))
     }
 
     /// Drains every event currently sitting in the ring buffer without

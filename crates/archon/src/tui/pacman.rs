@@ -9,9 +9,9 @@ use std::time::Duration;
 mod terminal;
 use anyhow::Result;
 use archon_distro::Distro;
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
-use ratatui::prelude::{Color, Frame, Rect, Style, Stylize};
+use ratatui::prelude::{Color, Frame, Rect, Style};
 use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType, Padding};
@@ -751,11 +751,21 @@ pub fn run_pipeline(
         if event::poll(Duration::from_millis(80))?
             && let Event::Key(key) = event::read()?
             && pressed(key)
-            && (term.private_input() || (!view.toggle(key.code) && !view.help && !view.history))
         {
-            if term.private_input() {
+            let private = term.private_input();
+            let interrupt = matches!(key.code, KeyCode::Char('c' | 'C'))
+                && key.modifiers.contains(KeyModifiers::CONTROL);
+            // Native interrupt remains available even while reviewing help or the journal.
+            if private || interrupt {
                 term.parser.set_scrollback(0);
-                term.private_key(key)?;
+                if private {
+                    term.private_key(key)?;
+                } else {
+                    term.input(key)?;
+                }
+                continue;
+            }
+            if view.toggle(key.code) || view.help || view.history {
                 continue;
             }
             let offset = term.parser.screen().scrollback();

@@ -170,6 +170,17 @@ installation.
 `pacman -Sy` partial upgrade. Persistent mirror 404s may still require checking
 mirror synchronization or `sudo pacman -Syyu`.
 
+Archon resolves Arch dependencies from pacman's local databases and AUR
+metadata before execution. The resolver indexes selected virtual providers
+and conflicts. Repository archives, download parallelism, the package cache,
+and signature checks use pacman's configuration. Pacman performs its final
+dependency and transaction validation before committing the selected targets.
+
+The local metadata snapshots use compressed storage when refreshed.
+Set `ARCHON_NO_METADATA_CACHE=1` to read the native databases directly
+without writing Archon metadata snapshots. Pacman's archive cache remains
+available in either mode.
+
 AUR fetch/build stages show a two-stage progress bar, elapsed time, output volume,
 the latest build output and seconds since the last output. Stage counts are not
 a compilation percentage: compilers can spend time working silently. Redirected
@@ -287,14 +298,16 @@ monitoring still need successful end-to-end runs before production use.
   Before the first AUR install, run `archon setup-helper` once; this requests
   administrator authorization to copy the companion `archon-install-helper`
   to `/usr/local/libexec` as root-owned mode 0755. It does not set the helper
-  setuid. The receiver accepts only bounded package/signature bytes on stdin,
-  stages them in root-private storage, and passes staged archives to pacman
+  setuid. The CLI and receiver authenticate each other over a local Unix
+  socket. The receiver stages bounded package and signature bytes in
+  root-private storage and passes staged archives to pacman
   without changing `/etc/pacman.conf`; pacman remains responsible for native
   signature verification and transaction confirmation. `LocalFileSigLevel`
   requirements are supported when valid adjacent signatures are provided.
-  eBPF is optional through `--report`. Zero-event and flagged reports block
-  installation. Live tracepoint compatibility, event loss, malicious builds,
-  and privileged installation are UNVERIFIED in this audit environment.
+  eBPF is optional through `--report`. Flagged reports, lost events and
+  reports with zero captured events block installation. A disposable Arch
+  guest verified live capture, event-loss detection, and native signature
+  acceptance and rejection. Broader kernel coverage remains open.
 - `--report` fails closed on non-Arch systems because their native package
   managers do not use Archon’s AUR build/monitor pipeline.
 - Install/remove reject empty package names and names beginning with `-` so
@@ -304,13 +317,12 @@ monitoring still need successful end-to-end runs before production use.
   helper must be refreshed with `archon setup-helper` for this fix to take effect.
 - PGP imports now execute inside bwrap as the build user, with strict
   fingerprints and GPG options disabled. The parent never modifies the build
-  keyring. Real unprivileged bwrap/GPG preparation is tested; privileged user
-  switching and successful signature verification still need end-to-end checks.
+  keyring. Real unprivileged bwrap/GPG preparation and signed-source
+  verification are covered by the Arch sandbox probe.
 - Archive identity is checked with pacman; ambiguous outputs fail explicitly.
   The archive and adjacent signature are frozen before transfer, then staged
-  privately by the root-owned receiver. Hermetic protocol tests pass; the
-  real privileged receiver and native signature enforcement remain UNVERIFIED
-  here. Custom pacman.conf
+  privately by the root-owned receiver. The privileged VM probe verifies
+  the receiver and native signature enforcement. Custom pacman.conf
   repository priority, cache concurrency,
   and all package relationship combinations have not been exhaustively audited.
 - ALPM comparison matched native vercmp for 900 tested pairs. Native dpkg parity

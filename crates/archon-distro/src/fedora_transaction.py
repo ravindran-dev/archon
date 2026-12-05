@@ -138,7 +138,14 @@ def resolve(lib, request, write=False):
     # versions retain their own locking/system-change checks in run().
     if hasattr(base, "lock_system_repo"):
         access = lib.utils.LockAccess_WRITE if write else lib.utils.LockAccess_READ
-        if not base.lock_system_repo(access, lib.utils.LockBlocking_NON_BLOCKING):
+        try:
+            locked = base.lock_system_repo(access, lib.utils.LockBlocking_NON_BLOCKING)
+        except TypeError:
+            # Fedora 44's SWIG wrapper exposes the enum constants but
+            # rejects them as Base method arguments. The default invocation
+            # takes WRITE/NON_BLOCKING. Loading the sack acquires READ.
+            locked = base.lock_system_repo() if write else True
+        if not locked:
             raise BridgeError("native_locked", "Native system repository is locked by another package operation")
     sack.load_repos()
     goal = lib.base.Goal(base)

@@ -347,6 +347,10 @@ fn read_plan(
 
 pub fn apply(id: &str, yes: bool, json_output: bool) -> Result<()> {
     ensure!(
+        !id.starts_with("arch-"),
+        "Arch install journals cannot be replayed; use archon transaction recover {id}"
+    );
+    ensure!(
         !json_output || yes,
         "JSON execution requires --yes; review the saved plan first"
     );
@@ -516,7 +520,9 @@ fn drive_apply(
                 message,
                 uncertain,
             } => {
-                record.set_status(if uncertain {
+                // The durable checkpoint remains authoritative once
+                // permission to start the native commit has been sent.
+                record.set_status(if session.commit_started || uncertain {
                     Status::Committing
                 } else {
                     Status::Failed
@@ -540,8 +546,13 @@ fn checkpoint(current: Status, phase: &str) -> Result<Status> {
 pub fn list(json_output: bool) -> Result<()> {
     let store = Store::open(&state_directory()?, false)?;
     let records = store.list()?;
+    let arch = store.list_arch()?;
     if json_output {
-        emit(true, "transactions", json!({"transactions": records}));
+        emit(
+            true,
+            "transactions",
+            json!({"transactions": records, "arch_installs": arch}),
+        );
     } else {
         for record in records {
             println!(
@@ -549,12 +560,20 @@ pub fn list(json_output: bool) -> Result<()> {
                 record.id, record.status, record.plan.request.operation
             );
         }
+        for record in arch {
+            println!("{}  {:?}  Arch install", record.id, record.status);
+        }
     }
     Ok(())
 }
 
 pub fn show(id: &str, json_output: bool) -> Result<()> {
     let store = Store::open(&state_directory()?, false)?;
+    if id.starts_with("arch-") {
+        let record = store.load_arch(id)?;
+        emit(json_output, "arch_install", json!({"transaction": record}));
+        return Ok(());
+    }
     let record = store.load(id)?;
     if json_output {
         emit(true, "transaction", json!({"transaction": record}));
@@ -570,6 +589,26 @@ pub fn show(id: &str, json_output: bool) -> Result<()> {
 
 pub fn recover(id: &str, json_output: bool) -> Result<()> {
     let store = Store::open(&state_directory()?, true)?;
+    if id.starts_with("arch-") {
+        let mut record = store.load_arch(id)?;
+        record.recover()?;
+        store.save_arch(&record)?;
+        let guidance = if record.status == Status::Uncertain {
+            "Inspect pacman history and package state with archon history and archon check before preparing a new install."
+        } else {
+            "Arch install journal has no pending replay. Use archon transaction show to review the recorded batches."
+        };
+        emit(
+            json_output,
+            "recovery",
+            json!({
+                "id": id, "status": record.status, "safe_to_retry": false,
+                "active_batch": record.active_batch, "completed_batches": record.completed_batches,
+                "guidance": guidance
+            }),
+        );
+        return Ok(());
+    }
     let mut record = store.load(id)?;
     record.recover()?;
     store.save(&record)?;
@@ -753,6 +792,9 @@ for phase in ['downloading','verifying','committing']:
 assert json.loads(record.read_text())['status'] == 'committing'
 marker.write_text('native commit executed after durable checkpoint')
 if mode == 'crash': sys.exit(9)
+if mode == 'error_after_commit':
+    emit('error',code='internal_error',message='late failure',uncertain=False)
+    sys.exit(9)
 emit('complete')
 "#;
 
@@ -832,6 +874,18 @@ emit('complete')
     #[test]
     fn missing_completion_after_commit_requires_uncertain_recovery() {
         let (outcome, mut record, committed) = run_fake("crash", false);
+        assert!(outcome.is_err());
+        assert!(committed);
+        assert_eq!(record.status, Status::Committing);
+        record.owner.boot_id = "previous-boot".into();
+        record.recover().unwrap();
+        assert_eq!(record.status, Status::Uncertain);
+        assert!(!record.status.can_apply());
+    }
+
+    #[test]
+    fn a_late_helper_error_cannot_make_a_committed_plan_replayable() {
+        let (outcome, mut record, committed) = run_fake("error_after_commit", false);
         assert!(outcome.is_err());
         assert!(committed);
         assert_eq!(record.status, Status::Committing);

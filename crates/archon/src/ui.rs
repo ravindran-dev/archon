@@ -377,11 +377,28 @@ pub fn print_report(report: &BuildReport) {
         color::bold(&format!("Build report for {}", report.package))
     );
     println!("  {} syscall event(s) observed", report.total_events);
+    if report.lost_events > 0 {
+        println!(
+            "  {}",
+            color::bold_red(&format!(
+                "Monitoring incomplete · {} event(s) lost",
+                report.lost_events
+            ))
+        );
+    } else if report.total_events == 0 {
+        println!(
+            "  {}",
+            color::bold_red("Monitoring incomplete · no events captured")
+        );
+    }
     if report.is_clean() {
         println!(
             "  {}",
             color::green("no policy violations — nothing flagged")
         );
+        return;
+    }
+    if report.flagged.is_empty() {
         return;
     }
     println!(
@@ -393,8 +410,8 @@ pub fn print_report(report: &BuildReport) {
             "    {} pid={} comm={} — {}",
             color::red("[!]"),
             flagged.event.pid,
-            flagged.event.comm_str(),
-            color::red(&flagged.reason.to_string())
+            terminal_text(flagged.event.comm_str()),
+            color::red(&terminal_text(&flagged.reason.to_string()))
         );
     }
 }

@@ -273,24 +273,36 @@ purely doc/metadata.
 
 `makepkg` runs in two separate `bwrap` invocations, not one:
 
-1. **Fetch** (`makepkg --nobuild`) — downloads and extracts `source=()`,
-   runs `prepare()`. Network allowed; filesystem writes confined to the
-   package directory.
-2. **Build** (`makepkg --noextract`) — runs `build()` and `package()`
-   against what stage 1 already fetched. **Network fully unshared** — a
-   compromised build script has zero egress here, verified live by having
-   a `build()` step attempt a `curl` and observing `Could not resolve
-   host`.
+1. **Fetch** uses a generated recipe containing source declarations from the
+   AUR checkout's static `.SRCINFO`. For local builds, Archon obtains the
+   declarations from `makepkg --printsrcinfo` in an offline sandbox. The
+   downloader sees its own workspace and selected toolchain, DNS and TLS
+   paths. It stages remote files for the offline build.
+2. **Build** runs the real recipe using `makepkg --holdver` in a private
+   network namespace. Makepkg verifies checksums and signatures, then
+   extracts sources and runs the package's preparation and build functions.
 
-Both stages retain makepkg's dependency checks. Archon's resolver installs
-runtime, build and check dependencies before the sandbox starts; makepkg then
-checks the actual recipe against the installed packages before doing work.
-Neither stage passes `--syncdeps`, so builds cannot install packages from
-inside the sandbox. Normal installation uses local metadata and performs no
+AUR source declarations must match the recipe. Archon stages sources for
+each build, so repeat builds may download them again. Remote transports are
+limited to HTTP, HTTPS, FTP, FTPS, native Git and supported VCS over HTTP(S).
+
+Archon's resolver installs runtime, build and check dependencies before the
+sandbox starts. The build stage checks them with makepkg against the installed
+packages. Archon omits makepkg's automatic dependency installation.
+Normal installation uses local metadata and performs no
 system upgrade. Explicit `install --refresh` runs `pacman -Syu` after
 confirmation, then loads fresh metadata and resolves the installation plan for
 confirmation. Refresh precedes resolution so stale databases cannot block it. Already-current requests without --refresh return immediately;
 `--dry-run` never refreshes or mutates installed packages.
+
+The sandbox supervisor allows 45 minutes per fetch command and four hours
+per build, followed by a ten-second termination grace period. Child
+processes inherit a 64 GiB per-file write ceiling and a zero core-dump
+limit. Systemd user scopes and monitored cgroups add a four-CPU quota,
+1,024 tasks and a memory ceiling of 75% of host RAM. Unprivileged builds
+without a running user manager retain the deadline and per-file limits.
+The offline stage retains the host root read-only for native dependency
+and toolchain paths, with private home, runtime and temporary mounts.
 
 Build output is drained incrementally into a bounded 256 KiB tail. The stage
 bar shows elapsed time, the latest output, output volume and time since the
