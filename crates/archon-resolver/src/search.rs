@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use archon_types::{Dependency, PackageMeta, PackageSource, VersionBackend, VersionCompareError};
 
 use crate::{
-    InstallPlan, ResolveError, Resolver, TARGET, build_plan, check_conflicts, note_requirer,
-    package_conflict, try_satisfy,
+    InstallPlan, ResolveError, Resolver, TARGET, build_plan, note_requirer, package_conflict,
+    try_satisfy,
 };
 
 #[derive(Clone)]
@@ -327,7 +327,6 @@ pub(super) fn resolve(
                     Task::Select(dep, requirer, meta) => select(&mut state, dep, requirer, *meta)?,
                 }
             }
-            check_conflicts(&state.resolved)?;
             build_plan(state.resolved.clone(), &state.requirers)
         })();
         match result {

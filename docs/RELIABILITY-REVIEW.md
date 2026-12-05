@@ -66,6 +66,23 @@ ARCHON_AUDIT_BIN="$PWD/target/release/archon" python3 scripts/check-live-sandbox
 cargo run --release --locked -p archon-monitor --example bench_store
 ```
 
+## Runtime limits and lock scope
+
+Arch uses a two-minute AUR network budget for each resolver attempt in addition
+to the resolver's work limit. Native package downloads and sandbox builds
+have their own execution paths. AUR checkout preparation still shares a
+cache-root lock across builds. Once the checkout and package lock
+are ready, other package bases can progress independently. Archon releases
+the package lock after freezing its archives and signatures for handoff.
+
+Prepared Fedora transactions ask for confirmation before taking the journal
+or native write lock and re-resolve the plan after confirmation. The bridge
+allows ten minutes for each pre-commit protocol event. On timeout, Archon
+closes the protocol and records the last durable state for recovery. An
+active helper can retain its native lock until it exits. Once RPM commit
+starts, Archon waits for the native result so an arbitrary deadline cannot
+interrupt an active transaction.
+
 ## Remaining release limits
 
 Privileged monitoring/UID dropping and an actual receiver-to-pacman install

@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
 use archon_types::{PackageMeta, PackageProvider, ProviderError};
 
@@ -15,6 +18,8 @@ pub enum AurError {
     Http(#[from] reqwest::Error),
     #[error("AUR RPC returned an error: {0}")]
     Rpc(String),
+    #[error("AUR resolution exceeded its network deadline")]
+    ResolutionDeadline,
     #[error("AUR package {name} has malformed metadata: {detail}")]
     BadMetadata { name: String, detail: String },
 }
@@ -28,6 +33,7 @@ pub enum AurError {
 pub struct AurClient {
     http: reqwest::blocking::Client,
     base_url: String,
+    resolution_deadline: Option<Instant>,
     /// name -> Some(meta) if it exists on the AUR, None if a previous query
     /// established it doesn't (negative caching matters: the resolver probes
     /// the AUR for every name the official repos couldn't satisfy).
@@ -41,13 +47,29 @@ impl AurClient {
         Ok(Self {
             http: reqwest::blocking::Client::builder()
                 .connect_timeout(std::time::Duration::from_secs(10))
-                .timeout(std::time::Duration::from_secs(30))
+                .timeout(RPC_TIMEOUT)
                 .user_agent(concat!("archon/", env!("CARGO_PKG_VERSION")))
                 .build()?,
             base_url: base_url.into(),
+            resolution_deadline: None,
             cache: RefCell::new(HashMap::new()),
             bases: RefCell::new(HashMap::new()),
         })
+    }
+
+    pub fn set_resolution_deadline(&mut self, deadline: Option<Instant>) {
+        self.resolution_deadline = deadline;
+    }
+
+    fn request_timeout(&self) -> Result<Duration, AurError> {
+        let Some(deadline) = self.resolution_deadline else {
+            return Ok(RPC_TIMEOUT);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AurError::ResolutionDeadline);
+        }
+        Ok(remaining.min(RPC_TIMEOUT))
     }
 
     /// Batch metadata lookup via `/rpc/v5/info`. Consults the cache first
@@ -65,6 +87,7 @@ impl AurClient {
                 .http
                 .get(format!("{}/rpc/v5/info", self.base_url))
                 .query(&params)
+                .timeout(self.request_timeout()?)
                 .send()?
                 .error_for_status()?
                 .json()?;
@@ -102,6 +125,7 @@ impl AurClient {
             .http
             .get(format!("{}/rpc/v5/search/{dep_name}", self.base_url))
             .query(&[("by", "provides")])
+            .timeout(self.request_timeout()?)
             .send()?
             .error_for_status()?
             .json()?;
@@ -206,6 +230,20 @@ mod tests {
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn expired_resolution_deadline_rejects_uncached_metadata_and_provider_lookups() {
+        let mut client = AurClient::new("http://127.0.0.1:1").unwrap();
+        client.set_resolution_deadline(Some(Instant::now()));
+        assert!(matches!(
+            client.info(&["example".into()]),
+            Err(AurError::ResolutionDeadline)
+        ));
+        assert!(matches!(
+            client.search_by_provides("example"),
+            Err(AurError::ResolutionDeadline)
+        ));
+    }
 
     /// Minimal canned-response HTTP server: routes are (path-substring,
     /// body) pairs; each accepted connection gets the first matching route.

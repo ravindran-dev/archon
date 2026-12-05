@@ -263,7 +263,12 @@ pub fn audit_unmonitored_install() -> Result<()> {
         wrapper = entry_wrapper
     (directory / 'install.rs').write_text(production + wrapper)
     modules = ''.join(f'#[path = {json.dumps(str(src / (name + ".rs")))}] mod {name};\n'
-                      for name in ['build_lock', 'archive', 'color', 'correction', 'pgp', 'search', 'spinner', 'srcinfo', 'ui'])
+                      for name in ['build_lock', 'archive', 'color', 'correction', 'pgp', 'search', 'spinner', 'srcinfo', 'telemetry', 'transaction_state', 'ui'])
+    # Load tui.rs through Rust's ordinary module lookup so its nested modules
+    # resolve relative to the tui directory.
+    (directory / 'tui.rs').write_text((src / 'tui.rs').read_text())
+    (directory / 'tui').symlink_to(src / 'tui', target_is_directory=True)
+    modules += 'mod tui;\n'
     modules += ('#[cfg(test)] extern crate self as audit_test;\n'
                 f'#[path = {json.dumps(str(src / "handoff.rs"))}] mod handoff;\nmod commands {{\n'
                 f'#[path = {json.dumps(str(directory / "install.rs"))}] pub mod install;\n'
@@ -271,25 +276,41 @@ pub fn audit_unmonitored_install() -> Result<()> {
                 f'#[path = {json.dumps(str(src / "commands/native.rs"))}] pub mod native;\n'
                 '}\nfn main() -> anyhow::Result<()> { commands::install::audit_unmonitored_install() }\n')
     (directory / 'main.rs').write_text(modules)
-    deps = Path(os.environ.get('ARCHON_AUDIT_DEPS', ROOT / 'target/debug/deps'))
     manifest = tomllib.loads((ROOT / 'crates/archon/Cargo.toml').read_text())
     output = directory / 'direct-install'
-    command = ['rustc', '--edition=2024', '--cfg', 'test', '-Adead_code', str(directory / 'main.rs'),
-               '-L', f'dependency={deps}', '-o', str(output)]
+    artifact_file = os.environ.get('ARCHON_AUDIT_ARTIFACTS')
+    if artifact_file:
+        messages = Path(artifact_file).read_text()
+    else:
+        messages = subprocess.check_output(
+            ['cargo', 'build', '--locked', '--bins', '--message-format=json'],
+            cwd=ROOT, text=True,
+        )
+
+    libraries = {}
+    search_paths = set()
+    for line in messages.splitlines():
+        event = json.loads(line)
+        if event['reason'] == 'compiler-artifact':
+            for filename in event['filenames']:
+                library = Path(filename)
+                if library.suffix in {'.rlib', '.so'}:
+                    search_paths.add(f'dependency={library.parent}')
+                if library.suffix == '.rlib':
+                    libraries[event['target']['name']] = library
+        elif event['reason'] == 'build-script-executed':
+            search_paths.update(event['linked_paths'])
+    command = ['rustc', '--edition=2024', '--cfg', 'test', '-Adead_code',
+               str(directory / 'main.rs'), '-o', str(output)]
+    for path in sorted(search_paths):
+        command += ['-L', path]
     for dependency in manifest['dependencies']:
         name = dependency.replace('-', '_')
-        libraries = sorted(deps.glob(f'lib{name}-*.rlib'), key=lambda p: p.stat().st_mtime)
-        if not libraries:
-            raise RuntimeError(f'Build archon first; compiled dependency missing: {name}')
-        command += ['--extern', f'{name}={libraries[-1]}']
-    for name in ['serde_json']:
-        libraries = sorted(deps.glob(f'lib{name}-*.rlib'), key=lambda p: p.stat().st_mtime)
-        if libraries:
-            command += ['--extern', f'{name}={libraries[-1]}']
-    libraries = sorted(deps.glob('libtempfile-*.rlib'), key=lambda p: p.stat().st_mtime)
-    if libraries:
-        command += ['--extern', f'tempfile={libraries[-1]}']
-    subprocess.run(command, check=True)
+        if name not in libraries:
+            raise RuntimeError(f'Cargo did not report a compiled library for {name}')
+        command += ['--extern', f'{name}={libraries[name]}']
+    env = dict(os.environ, CARGO_PKG_VERSION="audit")
+    subprocess.run(command, check=True, env=env)
     return output
 
 if __name__ == '__main__':

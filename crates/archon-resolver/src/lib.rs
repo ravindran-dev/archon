@@ -186,32 +186,6 @@ fn package_conflict(
     Ok(None)
 }
 
-/// Pairwise `conflicts=()` check across the resolved set. A package's
-/// conflict with its own name is ignored (idiomatic in PKGBUILDs for
-/// package renames/provides).
-fn check_conflicts(resolved: &HashMap<String, PackageMeta>) -> Result<(), ResolveError> {
-    let mut names: Vec<&String> = resolved.keys().collect();
-    names.sort();
-    for name in names {
-        let pkg = &resolved[name];
-        for conflict in &pkg.conflicts {
-            if conflict.name == pkg.name {
-                continue;
-            }
-            for other in resolved.values() {
-                if other.name != pkg.name && other.satisfies(conflict)? {
-                    return Err(ResolveError::PackageConflict {
-                        a: pkg.name.clone(),
-                        b: other.name.clone(),
-                        declared_by: pkg.name.clone(),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn build_plan(
     resolved: HashMap<String, PackageMeta>,
     requirers: &HashMap<String, Vec<(String, String)>>,

@@ -337,7 +337,7 @@ fn run_with_history(
             return Err(e);
         }
     };
-    let aur = AurClient::new(aur_url())?;
+    let mut aur = AurClient::new(aur_url())?;
     let local_db = if refresh && !dry_run {
         Some(
             archon_repo::LocalDb::load(Path::new(&local_dir()))
@@ -351,10 +351,14 @@ fn run_with_history(
         .map(|db| db.names().map(str::to_string).collect())
         .unwrap_or_default();
 
+    aur.set_resolution_deadline(Some(
+        std::time::Instant::now() + std::time::Duration::from_secs(120),
+    ));
     let providers: Vec<&dyn PackageProvider> = vec![&official, &aur];
     let resolve_result = Resolver::new(providers)
         .prefer_installed(&installed_names)
         .resolve(packages);
+    aur.set_resolution_deadline(None);
     let plan = match resolve_result {
         Ok(v) => v,
         Err(ResolveError::NotFound { name, required_by }) => {
@@ -927,16 +931,22 @@ fn build_aur_packages_with_installer(
     std::fs::create_dir_all(&build_root)
         .with_context(|| format!("failed to create build dir {}", build_root.display()))?;
 
-    let _build_root_lock = crate::build_lock::BuildLock::acquire(&build_root)?;
     println!();
     for group in aur_build_groups(pkgs) {
         let pkg = group[0];
         crate::telemetry::package(&pkg.meta);
-        let dest = clone_if_needed(aur, pkg, &build_root, None)?;
-        let _package_lock = crate::build_lock::BuildLock::acquire(&dest)?;
+        let (dest, package_lock) = {
+            // Serialize checkout creation and the handoff to the package lock.
+            // Other package bases can build while this package is in use.
+            let _checkout_lock = crate::build_lock::BuildLock::acquire(&build_root)?;
+            let dest = clone_if_needed(aur, pkg, &build_root, None)?;
+            let lock = crate::build_lock::BuildLock::acquire(&dest)?;
+            (dest, lock)
+        };
         let runner = SandboxRunner::new(&dest).capture_output(true);
         build_in_sandbox(&runner, &dest, pkg.meta.build_base())?;
         let files = built_group_files(&dest, &group)?;
+        drop(package_lock);
         println!(
             "{} Installing {} with pacman",
             color::cyan("→"),
@@ -1047,14 +1057,19 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
     if !mkdir.status()?.success() {
         bail!("cannot create build directory as the build user; fix its ownership before retrying");
     }
-    let _build_root_lock = crate::build_lock::BuildLock::acquire(&build_root)?;
     let store = open_monitor_store()?;
 
     for group in aur_build_groups(pkgs) {
         let pkg = group[0];
         crate::telemetry::package(&pkg.meta);
-        let dest = clone_if_needed(aur, pkg, &build_root, Some(&privileges))?;
-        let _package_lock = crate::build_lock::BuildLock::acquire(&dest)?;
+        let (dest, package_lock) = {
+            // Serialize checkout creation and the handoff to the package lock.
+            // Other package bases can build while this package is in use.
+            let _checkout_lock = crate::build_lock::BuildLock::acquire(&build_root)?;
+            let dest = clone_if_needed(aur, pkg, &build_root, Some(&privileges))?;
+            let lock = crate::build_lock::BuildLock::acquire(&dest)?;
+            (dest, lock)
+        };
         let report = run_monitored_build(
             &mut monitor,
             &store,
@@ -1072,6 +1087,7 @@ fn build_aur_packages_monitored(aur: &AurClient, pkgs: &[PlannedPackage]) -> Res
         }
 
         let pkg_files = built_group_files(&dest, &group)?;
+        drop(package_lock);
         if !ui::confirm(&format!("Install {} now via pacman -U?", pkg.meta.name))? {
             println!("skipped — package left at {}", dest.display());
             continue;
