@@ -301,6 +301,10 @@ fn main() {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
+    if let Some(result) = commands::nizho::dispatch(&cli.command) {
+        return result;
+    }
+
     use commands::install::Mode;
 
     let pipeline = match &cli.command {
