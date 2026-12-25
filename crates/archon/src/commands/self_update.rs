@@ -23,6 +23,11 @@ fn installation_root(executable: &Path) -> Result<PathBuf> {
 }
 
 pub fn run(root: Option<PathBuf>, dry_run: bool, yes: bool) -> Result<()> {
+    if root.is_none() && crate::handoff::packaged() {
+        bail!(
+            "this Archon is part of the system and is updated with it (`archon upgrade`); use --root ~/.local for a separate copy from GitHub"
+        );
+    }
     let root = match root {
         Some(root) => root,
         None => installation_root(&std::env::current_exe()?)?,

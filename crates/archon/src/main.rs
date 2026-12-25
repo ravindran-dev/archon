@@ -440,7 +440,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
                 .context("cannot locate archon executable directory")?
                 .join("archon-install-helper");
             handoff::install_helper(&source)?;
-            println!("Installed trusted package helper at {}", handoff::HELPER);
+            println!("Trusted package helper: {}", handoff::helper());
             Ok(())
         }
     }

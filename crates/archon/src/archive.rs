@@ -174,11 +174,11 @@ impl ArchiveInstaller for RootInstaller {
 /// Only callers that have passed the trusted-path preflight may use this.
 fn send_to_helper(archives: &[PackageArchive]) -> Result<()> {
     let mut command = if unsafe { libc::geteuid() } == 0 {
-        let mut command = Command::new(crate::handoff::HELPER);
+        let mut command = Command::new(crate::handoff::helper());
         command.env_remove("SUDO_UID");
         command
     } else {
-        crate::elevate::command(crate::handoff::HELPER)
+        crate::elevate::command(crate::handoff::helper())
     };
     let nonce = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let nonce = nonce.trim();

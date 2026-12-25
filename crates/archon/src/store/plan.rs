@@ -213,7 +213,7 @@ fn lists_age_days() -> Option<u64> {
 
 /// The root-owned helper is there and accepts the desktop's password window.
 pub fn helper_ready() -> bool {
-    let output = std::process::Command::new(crate::handoff::HELPER)
+    let output = std::process::Command::new(crate::handoff::helper())
         .arg("--pkexec-support")
         .output();
     output.is_ok_and(|o| {

@@ -329,7 +329,9 @@ monitoring still need successful end-to-end runs before production use.
   Before the first AUR install, run `archon setup-helper` once; this requests
   administrator authorization to copy the companion `archon-install-helper`
   to `/usr/local/libexec` as root-owned mode 0755. It does not set the helper
-  setuid. The CLI and receiver authenticate each other over a local Unix
+  setuid. An Archon installed as a system package brings its helper in
+  `/usr/lib/archon` and needs no setup.
+  The CLI and receiver authenticate each other over a local Unix
   socket. The receiver stages bounded package and signature bytes in
   root-private storage and passes staged archives to pacman
   without changing `/etc/pacman.conf`; pacman remains responsible for native

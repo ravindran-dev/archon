@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub const HELPER: &str = "/usr/local/libexec/archon-install-helper";
+/// Installed by `archon setup-helper`.
+const LOCAL_HELPER: &str = "/usr/local/libexec/archon-install-helper";
+/// Part of a distribution's Archon package: there is nothing to set up.
+const PACKAGED_HELPER: &str = "/usr/lib/archon/archon-install-helper";
 /// Printed by helpers that also accept a caller elevated through polkit.
 pub const PKEXEC_SUPPORT: &str = "archon-install-pkexec 1";
 pub const TRANSPORT_VERSION: &str = "archon-install-transport 1";
@@ -77,15 +80,36 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"@._+:-".contains(&c))
 }
 
+/// The helper that belongs to this Archon. One in /usr/bin came with the package
+/// and so did its helper; any other Archon uses the copy the user set up.
+pub fn helper() -> &'static str {
+    let own = std::env::current_exe().unwrap_or_default();
+    helper_for(&own, Path::new(PACKAGED_HELPER).exists())
+}
+
+fn helper_for(executable: &Path, packaged: bool) -> &'static str {
+    if packaged && executable.parent() == Some(Path::new("/usr/bin")) {
+        PACKAGED_HELPER
+    } else {
+        LOCAL_HELPER
+    }
+}
+
+/// True when this Archon is updated by the system's package manager.
+pub fn packaged() -> bool {
+    helper() == PACKAGED_HELPER
+}
+
 /// Every parent must be administrator-controlled, including the executable.
 pub fn check_helper() -> Result<()> {
-    let path = Path::new(HELPER);
+    let helper = helper();
+    let path = Path::new(helper);
     let mut component = PathBuf::from("/");
     let parts: Vec<_> = path.components().skip(1).collect();
     for (index, part) in parts.iter().enumerate() {
         component.push(part);
         let metadata = std::fs::symlink_metadata(&component).with_context(|| {
-            format!("installation helper is not securely installed at {HELPER}; run `archon setup-helper` after building the companion helper")
+            format!("installation helper is not securely installed at {helper}; run `archon setup-helper` after building the companion helper")
         })?;
         ensure!(
             !metadata.file_type().is_symlink()
@@ -162,6 +186,10 @@ pub fn prepare_root() -> Result<PathBuf> {
 /// Install an already-built helper with the system's trusted `install` tool.
 /// This only copies bytes; it never executes the candidate helper as root.
 pub fn install_helper(source: &Path) -> Result<()> {
+    if packaged() {
+        // nothing to copy: the package manager owns it
+        return check_helper();
+    }
     let source = source
         .canonicalize()
         .context("cannot locate helper binary")?;
@@ -173,7 +201,7 @@ pub fn install_helper(source: &Path) -> Result<()> {
     let status = crate::elevate::command("/usr/bin/install")
         .args(["-D", "-o", "root", "-g", "root", "-m", "0755"])
         .arg(&source)
-        .arg(HELPER)
+        .arg(LOCAL_HELPER)
         .status()
         .context("cannot run administrator setup; install helper manually as documented")?;
     ensure!(
@@ -370,6 +398,18 @@ fn read_array<const N: usize>(reader: &mut impl Read) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_packaged_archon_uses_the_packaged_helper() {
+        for (executable, packaged, helper) in [
+            ("/usr/bin/archon", true, PACKAGED_HELPER),
+            ("/usr/bin/archon", false, LOCAL_HELPER),
+            ("/home/me/.local/bin/archon", true, LOCAL_HELPER),
+            ("/usr/local/bin/archon", true, LOCAL_HELPER),
+        ] {
+            assert_eq!(helper_for(Path::new(executable), packaged), helper);
+        }
+    }
     fn message(name: &str, signature: bool) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
         bytes.extend(1u32.to_le_bytes());
