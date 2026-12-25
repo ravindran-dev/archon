@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/archon-horizontal-on-dark.svg">
+  <img alt="Archon package manager" src="assets/archon-horizontal-on-light.svg" width="360">
+</picture>
+
 # archon
 
 [![Crates.io](https://img.shields.io/crates/v/archon-cli.svg?logo=rust)](https://crates.io/crates/archon-cli)
@@ -81,6 +86,32 @@ The update builds GitHub source, including changes not yet released on crates.io
 If you use the privileged AUR helper, run `archon setup-helper` afterward to
 refresh its trusted copy. `archon upgrade` continues to upgrade system packages.
 
+### The app store window
+
+`archon-store` is Archon as an app store for the Dmon desktop: one place for the
+official repositories and the AUR, with categories, search, updates, progress and
+the build recipe before an AUR app is built. It needs GTK 3 (`gtk3`).
+
+```sh
+scripts/install-store.sh           # archon, its helper and the store, into ~/.local
+archon-store                       # or: archon-store page updates
+                                   #     archon-store app obs-studio
+                                   #     archon-store search krita
+```
+
+- It takes its colours, font and motion setting from the active Dmon theme and
+  changes with it. Archon's full-screen terminal views use the theme's colours too.
+- Installed games open in the Dmon Gaming Hub, on their own page.
+- pacman runs through polkit, so the desktop's own password window asks; the store
+  never sees the password. AUR apps are built first, and it asks when the build is done.
+- `archon self-update` does not update the window; run the script again for that.
+
+The window holds no package logic. It talks to `archon store serve`: one JSON object
+per line on stdin (`{"id": 1, "method": "search", "params": {"query": "krita"}}`),
+one per answer on stdout (`{"id": 1, "result": ...}` or `{"id": 1, "error": ...}`),
+and lines with `"event"` when jobs or packages change. `archon store call METHOD JSON`
+asks once. Jobs keep running when the window is closed.
+
 ## Quick start
 
 ```sh
@@ -105,6 +136,58 @@ archon check                     # native dependency consistency check
 Useful flags: `--dry-run` (plan only, no changes), `--yes` (skip archon's
 prompt), `--all` (search: show every match instead of the top 15).
 
+### Terminal views
+
+![Arch Linux upgrade dashboard showing recent pacman activity](docs/images/arch-upgrade-dashboard.png)
+
+On Arch Linux, `archon upgrade` opens an interactive pacman dashboard when
+run in a terminal. Review the command and recent pacman activity, then press
+Y to start the native upgrade or N to cancel. On wide terminals, the environment
+and journal sit beside the live pacman pane. Enter native confirmations and sudo
+credentials in that pane. F1 opens help and F5 toggles the journal. Pacman
+supplies download progress, rates and verification messages. In a second terminal,
+`archon upgrade --watch` follows pacman's configured log, including changes
+made by other pacman clients. Use ↑/↓ to scroll and End to follow the latest
+entries. This view also works before a transaction starts.
+
+- `archon search` opens a type-to-search picker on Arch. Type `google` or
+  `google browser` to find the stable Chrome package, `google-chrome`. The
+  picker matches words against package names and descriptions in the official
+  repositories and AUR. ↑/↓ selects, Enter previews, and F2 starts the install
+  workflow. `archon search firefox` starts with a query already entered.
+  Use `--all` for the full result set. Piped searches retain plain output.
+- `archon install google-chrome-bin` resolves the compatibility alias to
+  `google-chrome` and opens the install dashboard in an interactive Arch
+  terminal. Review the resolved plan and confirmations there. Archive
+  downloads, sandbox build stages, and native installation output appear
+  in the live pane. The package card shows version, repository, description,
+  plan counts, current stage and elapsed time. During AUR fetches the transfer
+  row measures source-file growth in the build directory. Pacman downloads
+  use the rates pacman prints. A centered private-input dialog appears when
+  a native prompt disables terminal echo. The field shows asterisks as you type
+  and forwards keystrokes directly to the native command.
+  `archon build ./path/to/pkgbuild` uses the same layout
+  for local builds and leaves the resulting archives in the build directory.
+- On Fedora and RHEL systems managed by DNF, interactive `install`,
+  `upgrade`, `reinstall`, `remove`, and `refresh` open the transaction
+  dashboard. DNF displays its package plan and progress in the live output
+  pane, and the transfer card shows the native rate when available. Password
+  prompts use the same masked input field. Use `--dry-run` to print the
+  native command for review.
+- `archon plan firefox --tree` shows the resolved Arch dependency tree with
+  versions, sources, installed markers, and links to shared dependencies.
+- `archon transaction watch ID` opens the dashboard for a saved Fedora
+  transaction. Run `archon transaction apply ID` in another terminal to follow
+  it live. Use ↑/↓ to scroll package changes, J or F5 to open the observed
+  journal, and Q or Esc to close. Closing the dashboard leaves the running
+  transaction in progress. The meter counts completed native stages, and the
+  package list shows planned changes. Checkpoints between screen refreshes
+  can be skipped in the observed journal.
+
+The terminal views use your terminal palette and respect `NO_COLOR`. For
+redirected output, use `archon search` and `archon transaction show ID`. The
+existing `--json` transaction commands retain their event schema.
+
 On Arch, normal installation uses the current local repository databases and
 does **not** refresh repositories or upgrade the system. Already-current
 requests finish without invoking pacman. Use `archon install qemu --refresh`
@@ -117,6 +200,17 @@ installation.
 `--dry-run` never refreshes, upgrades or builds. Archon never runs a standalone
 `pacman -Sy` partial upgrade. Persistent mirror 404s may still require checking
 mirror synchronization or `sudo pacman -Syyu`.
+
+Archon resolves Arch dependencies from pacman's local databases and AUR
+metadata before execution. The resolver indexes selected virtual providers
+and conflicts. Repository archives, download parallelism, the package cache,
+and signature checks use pacman's configuration. Pacman performs its final
+dependency and transaction validation before committing the selected targets.
+
+The local metadata snapshots use compressed storage when refreshed.
+Set `ARCHON_NO_METADATA_CACHE=1` to read the native databases directly
+without writing Archon metadata snapshots. Pacman's archive cache remains
+available in either mode.
 
 AUR fetch/build stages show a two-stage progress bar, elapsed time, output volume,
 the latest build output and seconds since the last output. Stage counts are not
@@ -235,14 +329,18 @@ monitoring still need successful end-to-end runs before production use.
   Before the first AUR install, run `archon setup-helper` once; this requests
   administrator authorization to copy the companion `archon-install-helper`
   to `/usr/local/libexec` as root-owned mode 0755. It does not set the helper
-  setuid. The receiver accepts only bounded package/signature bytes on stdin,
-  stages them in root-private storage, and passes staged archives to pacman
+  setuid. An Archon installed as a system package brings its helper in
+  `/usr/lib/archon` and needs no setup.
+  The CLI and receiver authenticate each other over a local Unix
+  socket. The receiver stages bounded package and signature bytes in
+  root-private storage and passes staged archives to pacman
   without changing `/etc/pacman.conf`; pacman remains responsible for native
   signature verification and transaction confirmation. `LocalFileSigLevel`
   requirements are supported when valid adjacent signatures are provided.
-  eBPF is optional through `--report`. Zero-event and flagged reports block
-  installation. Live tracepoint compatibility, event loss, malicious builds,
-  and privileged installation are UNVERIFIED in this audit environment.
+  eBPF is optional through `--report`. Flagged reports, lost events and
+  reports with zero captured events block installation. A disposable Arch
+  guest verified live capture, event-loss detection, and native signature
+  acceptance and rejection. Broader kernel coverage remains open.
 - `--report` fails closed on non-Arch systems because their native package
   managers do not use Archon’s AUR build/monitor pipeline.
 - Install/remove reject empty package names and names beginning with `-` so
@@ -252,13 +350,12 @@ monitoring still need successful end-to-end runs before production use.
   helper must be refreshed with `archon setup-helper` for this fix to take effect.
 - PGP imports now execute inside bwrap as the build user, with strict
   fingerprints and GPG options disabled. The parent never modifies the build
-  keyring. Real unprivileged bwrap/GPG preparation is tested; privileged user
-  switching and successful signature verification still need end-to-end checks.
+  keyring. Real unprivileged bwrap/GPG preparation and signed-source
+  verification are covered by the Arch sandbox probe.
 - Archive identity is checked with pacman; ambiguous outputs fail explicitly.
   The archive and adjacent signature are frozen before transfer, then staged
-  privately by the root-owned receiver. Hermetic protocol tests pass; the
-  real privileged receiver and native signature enforcement remain UNVERIFIED
-  here. Custom pacman.conf
+  privately by the root-owned receiver. The privileged VM probe verifies
+  the receiver and native signature enforcement. Custom pacman.conf
   repository priority, cache concurrency,
   and all package relationship combinations have not been exhaustively audited.
 - ALPM comparison matched native vercmp for 900 tested pairs. Native dpkg parity
@@ -285,3 +382,56 @@ The immutable Nizho adapter and service-backed Flatpak workflow are described in
 [the Nizho integration notes](docs/NIZHO.md). System image-package deployment and
 production VM acceptance remain incomplete. These development changes must not
 be presented as a validated release.
+
+<!-- about-the-author:start -->
+
+<br />
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ravindran-dev/ravindran-dev/main/assets/author-banner.svg" width="100%" alt="About the Author" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/ravindran-dev">
+    <img src="https://avatars.githubusercontent.com/ravindran-dev?size=220" width="110" alt="Ravindran S" />
+  </a>
+</p>
+
+<h3 align="center">Ravindran S</h3>
+
+<p align="center">
+  <b>AI &amp; ML Engineer · Linux Systems Builder · Full-Stack Developer</b><br />
+  B.E. CSE (AI &amp; ML) at Chennai Institute of Technology, Chennai, India
+</p>
+
+<p align="center">
+  I build keyboard-first Linux desktops, small and fast edge-AI models, and full-stack products.
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ravindran-dev/ravindran-dev/main/assets/focus.svg" width="90%" alt="Linux and systems · Edge AI and ML · Full-stack · Open source (AWS s2n-tls contributor)" />
+</p>
+
+<p align="center">
+  <img src="https://skillicons.dev/icons?i=py,cpp,rust,go,ts,react,fastapi,pytorch,linux,arch,docker,aws&theme=dark" alt="Python, C++, Rust, Go, TypeScript, React, FastAPI, PyTorch, Linux, Arch, Docker, AWS" />
+</p>
+
+<p align="center">
+  <a href="https://ravindran-dev.github.io"><img src="https://img.shields.io/badge/Portfolio-ravindran--dev.github.io-7C3AED?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Portfolio" /></a>
+  <a href="https://github.com/ravindran-dev"><img src="https://img.shields.io/badge/GitHub-ravindran--dev-181717?style=for-the-badge&logo=github&logoColor=white" alt="GitHub" /></a>
+  <a href="https://www.linkedin.com/in/ravindran-s-982702327"><img src="https://img.shields.io/badge/LinkedIn-Ravindran%20S-0A66C2?style=for-the-badge&logo=linkedin&logoColor=white" alt="LinkedIn" /></a>
+  <br />
+  <a href="https://leetcode.com/u/ravindrans_dev/"><img src="https://img.shields.io/badge/LeetCode-ravindrans__dev-FFA116?style=for-the-badge&logo=leetcode&logoColor=111111" alt="LeetCode" /></a>
+  <a href="https://stackoverflow.com/users/32134462/ravindran-s"><img src="https://img.shields.io/badge/Stack%20Overflow-Ravindran%20S-F58025?style=for-the-badge&logo=stackoverflow&logoColor=white" alt="Stack Overflow" /></a>
+  <a href="mailto:ravindrans.dev@gmail.com"><img src="https://img.shields.io/badge/Email-ravindrans.dev%40gmail.com-EA4335?style=for-the-badge&logo=gmail&logoColor=white" alt="Email" /></a>
+</p>
+
+<p align="center">
+  <sub>If this project helped you, a star on the repo means a lot.</sub>
+</p>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/ravindran-dev/ravindran-dev/main/assets/footer.svg" width="100%" alt="" />
+</p>
+
+<!-- about-the-author:end -->

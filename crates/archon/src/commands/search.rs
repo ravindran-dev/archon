@@ -8,9 +8,10 @@
 //! specific), so this just runs the native tool's own search and prints
 //! its output as-is.
 
+use std::io::IsTerminal;
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use archon_aur::AurClient;
 use archon_distro::Distro;
 
@@ -24,13 +25,27 @@ use crate::spinner::Spinner;
 /// everything for the times it isn't.
 const DEFAULT_LIMIT: usize = 15;
 
-pub fn run(term: &str, all: bool) -> Result<()> {
+pub fn run(term: &str, all: bool, select: bool) -> Result<()> {
     let distro = Distro::detect();
     if !distro.is_arch() {
+        ensure!(!term.trim().is_empty(), "Enter a package search term");
+        ensure!(
+            !select,
+            "Interactive selection is available on Arch; run `archon search` without --select on this distro"
+        );
         return run_foreign_distro(&distro, term);
     }
+    if select {
+        crate::tui::check_terminal("archon search <term>")?;
+    }
 
-    let spinner = Spinner::start(format!("Searching for {term}"));
+    let interactive = crate::tui::check_terminal("archon search <term>").is_ok();
+    ensure!(
+        interactive || !term.trim().is_empty(),
+        "Enter a search term when using plain output"
+    );
+    let term_display = crate::ui::terminal_text(term);
+    let spinner = Spinner::start(format!("Searching for {term_display}"));
     let sync_dir = install::sync_dir();
     let official = match install::load_official_repos(true)
         .with_context(|| format!("failed to load official repo databases from {sync_dir}"))
@@ -43,20 +58,51 @@ pub fn run(term: &str, all: bool) -> Result<()> {
     };
     let aur = AurClient::new(install::aur_url())?;
 
-    let hits = crate::search::find(&official, &aur, term);
-    if hits.is_empty() {
-        spinner.fail(format!("no matches for {term}"));
+    if interactive {
+        spinner.clear();
+        if let Some((name, install_now)) = crate::tui::select_package(term, all, move |query| {
+            crate::search::discover(&official, &aur, query)
+        })? {
+            if install_now {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .args(["install", "--", &name])
+                    .status()?;
+                ensure!(status.success(), "Installation exited with {status}");
+            } else {
+                return install::run(&[name], install::Mode::Preview, false, false, false);
+            }
+        }
         return Ok(());
     }
-    spinner.success(format!("{} match(es)", hits.len()));
-
+    let hits = crate::search::find(&official, &aur, term);
+    if hits.is_empty() {
+        spinner.fail(format!("no matches for {term_display}"));
+        return Ok(());
+    }
     let shown = if all {
         hits.len()
     } else {
         hits.len().min(DEFAULT_LIMIT)
     };
+    let terminal = std::io::stdout().is_terminal();
+    if terminal {
+        spinner.clear();
+        println!(
+            "{} {} · {} results",
+            color::bold("Search"),
+            color::cyan(&term_display),
+            hits.len()
+        );
+    } else {
+        spinner.success(format!("{} match(es)", hits.len()));
+    }
+    display_results(&term_display, &hits[..shown], hits.len(), terminal);
+    Ok(())
+}
+
+fn display_results(term: &str, hits: &[crate::search::Hit], total: usize, terminal: bool) {
     println!();
-    for hit in &hits[..shown] {
+    for hit in hits {
         let tag = match hit.source {
             "official" => color::green("official"),
             _ => color::yellow("aur"),
@@ -64,27 +110,27 @@ pub fn run(term: &str, all: bool) -> Result<()> {
         print!(
             "  {} {} {}",
             tag,
-            color::bold(&hit.name),
-            color::dim(&hit.version)
+            color::bold(&crate::ui::terminal_text(&hit.name)),
+            color::dim(&crate::ui::terminal_text(&hit.version))
         );
         if hit.votes > 0 {
             print!(" {}", color::dim(&format!("({} votes)", hit.votes)));
         }
         if let Some(desc) = &hit.description {
-            print!(" — {desc}");
+            let prefix = if terminal { "\n    " } else { " — " };
+            print!("{prefix}{}", crate::ui::terminal_text(desc));
         }
         println!();
     }
-    if shown < hits.len() {
+    if hits.len() < total {
         println!(
             "\n{}",
             color::dim(&format!(
                 "…and {} more (sorted by popularity — run `archon search {term} --all` to see everything)",
-                hits.len() - shown
+                total - hits.len()
             ))
         );
     }
-    Ok(())
 }
 
 fn run_foreign_distro(distro: &Distro, term: &str) -> Result<()> {

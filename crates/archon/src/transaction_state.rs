@@ -153,6 +153,99 @@ impl Record {
     }
 }
 
+/// Durable boundaries for installing packages through multiple pacman
+/// sessions. A recorded in-flight batch always requires native inspection.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchInstallRecord {
+    pub schema_version: u32,
+    pub id: String,
+    pub requested: Vec<String>,
+    pub created_at: u64,
+    pub owner: ProcessIdentity,
+    pub status: Status,
+    pub active_batch: Option<Vec<String>>,
+    pub completed_batches: Vec<Vec<String>>,
+    pub skipped: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl ArchInstallRecord {
+    pub fn recover(&mut self) -> Result<()> {
+        if self.status.in_flight() {
+            ensure!(!self.owner.alive()?, "Arch install is still running");
+            self.fail("Arch install coordinator was interrupted".into());
+        }
+        Ok(())
+    }
+
+    fn fail(&mut self, error: String) {
+        self.status = if self.active_batch.is_some() || !self.completed_batches.is_empty() {
+            Status::Uncertain
+        } else {
+            Status::Failed
+        };
+        self.error = Some(error);
+    }
+}
+
+pub struct ArchInstallJournal {
+    directory: PathBuf,
+    pub record: ArchInstallRecord,
+}
+
+impl ArchInstallJournal {
+    pub fn start(requested: &[String]) -> Result<Self> {
+        let directory = state_directory()?;
+        let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        let record = ArchInstallRecord {
+            schema_version: 1,
+            id: format!("arch-{}", uuid.trim()),
+            requested: requested.to_vec(),
+            created_at: now(),
+            owner: ProcessIdentity::current()?,
+            status: Status::Resolving,
+            active_batch: None,
+            completed_batches: Vec::new(),
+            skipped: Vec::new(),
+            error: None,
+        };
+        let journal = Self { directory, record };
+        journal.save()?;
+        Ok(journal)
+    }
+
+    fn save(&self) -> Result<()> {
+        Store::open(&self.directory, true)?.save_arch(&self.record)
+    }
+
+    pub fn native_batch(
+        &mut self,
+        packages: Vec<String>,
+        run: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.record.active_batch = Some(packages);
+        self.record.status = Status::Committing;
+        self.save()?;
+        run()?;
+        self.record
+            .completed_batches
+            .extend(self.record.active_batch.take());
+        self.record.status = Status::Resolving;
+        self.save()?;
+        Ok(())
+    }
+
+    pub fn finish(&mut self, outcome: Result<()>) -> Result<()> {
+        match &outcome {
+            Ok(()) => self.record.status = Status::Completed,
+            Err(error) => self.record.fail(format!("{error:#}")),
+        }
+        self.save()?;
+        outcome
+    }
+}
+
 pub fn state_directory() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
@@ -170,6 +263,13 @@ pub struct Store {
     _lock: Option<File>,
 }
 
+#[derive(PartialEq, Eq)]
+pub struct RecordRevision {
+    inode: u64,
+    modified: SystemTime,
+    len: u64,
+}
+
 impl Store {
     #[cfg(test)]
     pub(crate) fn for_test(path: &Path) -> Result<Self> {
@@ -180,8 +280,12 @@ impl Store {
         Self::from_directory(File::open(path)?, true)
     }
     pub fn open(path: &Path, exclusive: bool) -> Result<Self> {
-        let directory = secure_directory(path)?;
+        let directory = secure_directory(path, true)?;
         Self::from_directory(directory, exclusive)
+    }
+
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::from_directory(secure_directory(path, false)?, false)
     }
 
     fn from_directory(directory: File, exclusive: bool) -> Result<Self> {
@@ -243,14 +347,67 @@ impl Store {
         ensure!(record.schema_version == 1, "unsupported journal schema");
         record.plan.validate().map_err(anyhow::Error::msg)?;
         let bytes = serde_json::to_vec_pretty(record)?;
+        self.save_bytes(&format!("{}.json", record.id), &bytes)
+    }
+
+    pub fn save_arch(&self, record: &ArchInstallRecord) -> Result<()> {
+        validate_id(&record.id)?;
+        ensure!(
+            record.id.starts_with("arch-") && record.schema_version == 1,
+            "invalid Arch journal identity"
+        );
+        self.save_bytes(
+            &format!("{}.arch", record.id),
+            &serde_json::to_vec_pretty(record)?,
+        )
+    }
+
+    pub fn load_arch(&self, id: &str) -> Result<ArchInstallRecord> {
+        validate_id(id)?;
+        let file = self.open_file(&format!("{id}.arch"), libc::O_RDONLY)?;
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RECORD,
+            "transaction record too large"
+        );
+        let record: ArchInstallRecord = serde_json::from_slice(&bytes)?;
+        ensure!(
+            record.id == id && record.schema_version == 1,
+            "invalid Arch journal identity"
+        );
+        Ok(record)
+    }
+
+    pub fn list_arch(&self) -> Result<Vec<ArchInstallRecord>> {
+        let mut records = Vec::new();
+        for entry in std::fs::read_dir(self.directory_path())? {
+            let entry = entry?;
+            if let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".arch"))
+            {
+                records.push(self.load_arch(id)?);
+            }
+        }
+        records.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        Ok(records)
+    }
+
+    fn save_bytes(&self, filename: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self._lock.is_some(),
+            "journal writes require exclusive workflow lock"
+        );
         ensure!(
             bytes.len() as u64 <= MAX_RECORD,
             "transaction record too large"
         );
         let mut temporary = tempfile::NamedTempFile::new_in(self.directory_path())?;
-        temporary.write_all(&bytes)?;
+        temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(self.directory_path().join(format!("{}.json", record.id)))?;
+        temporary.persist(self.directory_path().join(filename))?;
         self.directory.sync_all()?;
         Ok(())
     }
@@ -258,6 +415,31 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<Record> {
         validate_id(id)?;
         let file = self.open_file(&format!("{id}.json"), libc::O_RDONLY)?;
+        Self::read_record(file, id)
+    }
+
+    pub fn load_changed(
+        &self,
+        id: &str,
+        seen: &mut Option<RecordRevision>,
+    ) -> Result<Option<Record>> {
+        validate_id(id)?;
+        let file = self.open_file(&format!("{id}.json"), libc::O_RDONLY)?;
+        let meta = file.metadata()?;
+        let revision = RecordRevision {
+            inode: meta.ino(),
+            modified: meta.modified()?,
+            len: meta.len(),
+        };
+        if seen.as_ref() == Some(&revision) {
+            return Ok(None);
+        }
+        let record = Self::read_record(file, id)?;
+        *seen = Some(revision);
+        Ok(Some(record))
+    }
+
+    fn read_record(file: File, id: &str) -> Result<Record> {
         let mut bytes = Vec::new();
         file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
         ensure!(
@@ -309,7 +491,7 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn secure_directory(path: &Path) -> Result<File> {
+fn secure_directory(path: &Path, create: bool) -> Result<File> {
     ensure!(path.is_absolute(), "state directory must be absolute");
     let mut directory = File::open("/")?;
     for component in path.components() {
@@ -328,7 +510,7 @@ fn secure_directory(path: &Path) -> Result<File> {
             "unsafe transaction state parent"
         );
         let name = CString::new(name.as_encoded_bytes())?;
-        if unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+        if create && unsafe { libc::mkdirat(directory.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::AlreadyExists {
                 return Err(error.into());
@@ -391,6 +573,67 @@ mod tests {
         .unwrap();
         assert!(store.load(&record.id).is_err());
         assert!(store.list().is_err());
+    }
+
+    #[test]
+    fn watcher_reads_atomic_updates_without_taking_the_workflow_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = Store::for_test(dir.path()).unwrap();
+        let reader = Store::from_directory(File::open(dir.path()).unwrap(), false).unwrap();
+        let mut record = record();
+        writer.save(&record).unwrap();
+        let mut revision = None;
+        assert_eq!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Planned
+        );
+        assert!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .is_none()
+        );
+        record.set_status(Status::Downloading);
+        writer.save(&record).unwrap();
+        assert_eq!(
+            reader
+                .load_changed(&record.id, &mut revision)
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Downloading
+        );
+    }
+
+    #[test]
+    fn arch_recovery_preserves_completed_and_interrupted_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::for_test(dir.path()).unwrap();
+        let mut record = ArchInstallRecord {
+            schema_version: 1,
+            id: "arch-fixture".into(),
+            requested: vec!["app".into()],
+            created_at: now(),
+            owner: ProcessIdentity::current().unwrap(),
+            status: Status::Committing,
+            active_batch: Some(vec!["app".into()]),
+            completed_batches: vec![vec!["official-dependency".into()]],
+            skipped: vec![],
+            error: None,
+        };
+        assert!(record.recover().is_err());
+        record.owner.boot_id = "previous-boot".into();
+        store.save_arch(&record).unwrap();
+        let mut record = store.load_arch(&record.id).unwrap();
+        record.recover().unwrap();
+        assert_eq!(record.status, Status::Uncertain);
+        assert_eq!(record.active_batch.unwrap(), ["app"]);
+        assert_eq!(record.completed_batches, [vec!["official-dependency"]]);
+        assert!(!record.status.can_apply());
     }
 
     #[test]

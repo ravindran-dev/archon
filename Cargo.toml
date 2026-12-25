@@ -10,10 +10,23 @@ members = [
     "crates/archon-monitor",
     "crates/archon-distro",
     "crates/archon",
+    "crates/archon-store",
+]
+# The window needs GTK 3; `cargo build -p archon-store` builds it.
+default-members = [
+    "crates/archon-types",
+    "crates/archon-repo",
+    "crates/archon-aur",
+    "crates/archon-resolver",
+    "crates/archon-sandbox",
+    "crates/archon-monitor-common",
+    "crates/archon-monitor",
+    "crates/archon-distro",
+    "crates/archon",
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/ravindran-dev/archon"
@@ -29,14 +42,14 @@ repository = "https://github.com/ravindran-dev/archon"
 # every internal crate must be published in dependency order (types -> repo
 # -> aur -> resolver -> sandbox -> monitor-common -> monitor -> archon-cli)
 # before anything depending on it can be published itself.
-archon-types = { path = "crates/archon-types", version = "0.2.1" }
-archon-repo = { path = "crates/archon-repo", version = "0.2.1" }
-archon-aur = { path = "crates/archon-aur", version = "0.2.1" }
-archon-resolver = { path = "crates/archon-resolver", version = "0.2.1" }
-archon-sandbox = { path = "crates/archon-sandbox", version = "0.2.1" }
-archon-monitor-common = { path = "crates/archon-monitor-common", version = "0.2.1" }
-archon-monitor = { path = "crates/archon-monitor", version = "0.2.1" }
-archon-distro = { path = "crates/archon-distro", version = "0.2.1" }
+archon-types = { path = "crates/archon-types", version = "0.3.0" }
+archon-repo = { path = "crates/archon-repo", version = "0.3.0" }
+archon-aur = { path = "crates/archon-aur", version = "0.3.0" }
+archon-resolver = { path = "crates/archon-resolver", version = "0.3.0" }
+archon-sandbox = { path = "crates/archon-sandbox", version = "0.3.0" }
+archon-monitor-common = { path = "crates/archon-monitor-common", version = "0.3.0" }
+archon-monitor = { path = "crates/archon-monitor", version = "0.3.0" }
+archon-distro = { path = "crates/archon-distro", version = "0.3.0" }
 
 # External
 thiserror = "2"
@@ -48,11 +61,12 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 tar = "0.4"
 flate2 = "1"
 zstd = "0.13"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 aya = "0.14"
 aya-log = "0.3"
 log = "0.4"
 indicatif = "0.18"
 libc = "0.2"
+quick-xml = "0.38"
 env_logger = "0.11"
 tempfile = "3"

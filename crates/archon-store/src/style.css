@@ -1,0 +1,147 @@
+/* Sizes, radii and states follow the "Archon" design; colours are Dmon's tokens. */
+.archon { font-family: "JetBrains Mono", "JetBrainsMono Nerd Font", monospace; font-size: 14px; color: @fg; background-color: @bg0; }
+.archon * { outline-color: @accent; outline-width: 2px; outline-style: solid; outline-offset: 1px; -gtk-outline-radius: 10px; }
+.archon label { color: inherit; font-family: inherit; background: none; text-shadow: none; }
+.archon label selection, .archon textview selection, .archon entry selection { background-color: alpha(@accent, 0.3); color: @fg; }
+.archon viewport, .archon scrolledwindow, .archon overlay { background: none; border: none; }
+
+.h1 { font-size: 28px; font-weight: 700; letter-spacing: -0.5px; }
+.h2 { font-size: 18px; font-weight: 700; }
+.h3 { font-size: 14px; font-weight: 700; }
+.b { font-weight: 600; }
+.archon .f1 { color: @fg; }
+.archon .f2 { color: @fg2; }
+.archon .f3 { color: @fg3; }
+.sm { font-size: 12px; }
+.s13 { font-size: 13px; }
+.s15 { font-size: 15px; }
+.s16 { font-size: 16px; }
+.xs11 { font-size: 11px; }
+.archon .good { color: @success; }
+.archon .warn { color: @warning; }
+.archon .bad-ink { color: @error; }
+
+/* sidebar */
+.side { background-color: @bg1; border-right: 1px solid @border; padding: 20px 12px 12px; }
+.side.rail { padding: 20px 11px; }
+.brand { font-size: 16px; font-weight: 700; padding: 0 12px 14px; }
+.rail .brand { padding: 0 0 14px; }
+.nav { min-height: 40px; padding: 0 12px; border: none; border-radius: 10px; background: none; box-shadow: none; color: @fg2; font-weight: 500; transition: background-color 100ms, color 100ms; }
+.nav:hover { background: @surface; color: @fg; }
+.nav.on { background: @elevated; color: @fg; font-weight: 600; }
+.nav.on .ic { color: @accent; }
+.rail .nav { min-height: 48px; min-width: 48px; padding: 0; }
+.cnt { font-size: 12px; font-weight: 600; color: @fg; border: 1px solid @border; background: @surface; border-radius: 10px; padding: 0 7px; }
+.rail .cnt { font-size: 10px; padding: 0 4px; }
+.field { min-height: 38px; padding: 0 14px; border-radius: 20px; background: @surface; border: 1px solid @border; color: @fg3; transition: border-color 100ms; }
+.field:hover { border-color: @faint; }
+.field.focus { border-color: @accent; }
+.field entry { background: none; border: none; box-shadow: none; outline: none; padding: 0; min-height: 0; color: @fg; caret-color: @accent; }
+.field entry placeholder, .field entry:disabled { color: @fg3; }
+.dock { padding: 12px; border: 1px solid @border; border-radius: 12px; background: @surface; box-shadow: none; color: @fg; transition: border-color 100ms; }
+.rail .dock { padding: 13px 0; }
+.dock:hover { border-color: @faint; }
+.dockbar { background: @bg1; border-top: 1px solid @border; padding: 8px 16px; }
+.nbar { background: @bg1; border-bottom: 1px solid @border; padding: 10px 16px; font-weight: 700; }
+.menu { background: @bg1; border-right: 1px solid @border; padding: 20px 12px; }
+.notice { background: @bg1; border-bottom: 1px solid @border; font-size: 13px; color: @fg2; }
+
+/* buttons */
+.btn { min-height: 34px; padding: 0 18px; border-radius: 22px; border: 1px solid transparent; background: none; box-shadow: none; color: @fg; font-size: 13px; font-weight: 600; transition: background-color 100ms, border-color 100ms, color 100ms; }
+.btn.pri { background: @accent; color: @on_accent; }
+.btn.pri:hover { background: @accent_hover; }
+.btn.sec, .btn.work, .btn.wait { background: @elevated; border-color: @border; }
+.btn.sec:hover, .btn.work:hover { border-color: @faint; }
+.btn.gh { padding: 0 12px; color: @fg2; }
+.btn.gh:hover { background: @elevated; color: @fg; }
+.btn.bad { border-color: @error; color: @error; }
+.btn.bad:hover { background: @elevated; }
+.btn.lg { min-height: 42px; padding: 0 28px; font-size: 14px; min-width: 96px; }
+.btn.xs { min-height: 30px; padding: 0 14px; font-size: 12px; min-width: 60px; }
+.btn.gh.xs { min-width: 0; padding: 0 12px; }
+.btn.icon { min-width: 40px; min-height: 40px; padding: 0; }
+.btn:disabled { color: @fg3; background: none; border-color: @border; }
+.btn.wait:disabled, .btn.work:disabled { background: @elevated; }
+.more { padding: 4px 0; background: none; border: none; box-shadow: none; font-size: 12px; font-weight: 600; color: @fg2; }
+.more:hover { color: @fg; }
+.src { min-height: 20px; padding: 0 9px; border-radius: 11px; border: 1px solid @faint; font-size: 11px; font-weight: 600; color: @fg2; }
+.src.aur { border-style: dashed; color: @fg; }
+.src.dmon { border-color: @border; background: @elevated; color: @fg; }
+
+/* rows and cards */
+.row { padding: 12px 0; }
+.row.small { padding: 8px 0; }
+.line { border-bottom: 1px solid @border; }
+.hit:hover .nm { color: @fg; text-decoration-line: underline; text-decoration-color: @faint; }
+.nm { font-weight: 600; }
+.lst { background: @surface; border: 1px solid @border; border-radius: 14px; padding: 4px 20px; }
+.card { background: @surface; border: 1px solid @border; border-radius: 12px; box-shadow: 0 2px 8px alpha(@shadow, 0.16); transition: border-color 100ms; }
+.card.hit:hover { border-color: @faint; }
+.card.hero { border-radius: 14px; }
+.pad20 { padding: 20px; }
+.pad16 { padding: 16px; }
+.pad36 { padding: 36px; }
+.dev { background: @bg1; border: 1px solid @border; border-radius: 14px; padding: 28px 32px; }
+.note { padding: 14px 16px; border-radius: 12px; background: @bg1; border: 1px solid @border; font-size: 13px; color: @fg2; }
+.nosh { padding: 18px 20px; border: 1px dashed @faint; border-radius: 12px; color: @fg2; }
+.big { min-width: 62px; min-height: 62px; border-radius: 32px; border: 1px solid @border; background: @surface; }
+.dot { min-width: 18px; min-height: 18px; border-radius: 10px; border: 1px solid @faint; }
+.dot.done { border-color: @success; color: @success; }
+.dot.large { min-width: 30px; min-height: 30px; border-radius: 16px; }
+.sep { min-height: 1px; background: @border; }
+.work-p { padding: 20px 24px 16px; background: @surface; border: 1px solid @border; border-radius: 14px; box-shadow: 0 2px 8px alpha(@shadow, 0.16); }
+.archon .st { font-size: 13px; color: @fg3; }
+.archon .st.now { color: @fg; font-weight: 600; }
+.archon .st.dn { color: @fg2; }
+.wl { padding-top: 14px; border-top: 1px solid @border; }
+.op { padding: 14px; border-radius: 12px; border: 1px solid @border; background: @surface; box-shadow: none; color: @fg; transition: border-color 100ms; }
+.op:hover { border-color: @faint; }
+.op.on { border-color: @accent; }
+.rd { min-width: 12px; min-height: 12px; border-radius: 8px; border: 2px solid @faint; }
+.on .rd { min-width: 6px; min-height: 6px; border: 5px solid @accent; }
+.archon .desc { font-size: 15px; color: @fg2; }
+.tree { border: 1px solid @border; border-radius: 12px; background: @bg1; padding: 8px 16px; font-size: 13px; }
+.seg { padding: 3px; border-radius: 20px; background: @surface; border: 1px solid @border; }
+.seg button { min-height: 30px; padding: 0 16px; border: none; border-radius: 16px; background: none; box-shadow: none; color: @fg2; font-size: 13px; font-weight: 500; }
+.seg button:hover { color: @fg; }
+.seg button.on { background: @elevated; color: @fg; font-weight: 600; }
+.archon combobox button { min-height: 38px; padding: 0 14px; border-radius: 20px; border: 1px solid @border; background: @surface; box-shadow: none; color: @fg; font-size: 13px; }
+.archon menu, .archon combobox menu { background: @elevated; color: @fg; border: 1px solid @border; }
+.archon switch { min-width: 44px; min-height: 24px; border-radius: 13px; border: 1px solid @faint; background: @elevated; box-shadow: none; font-size: 0; color: transparent; }
+.archon switch:checked { background: @accent; border-color: @accent; }
+.archon switch slider { min-width: 20px; min-height: 20px; margin: 2px; border-radius: 50%; border: none; background: @fg2; box-shadow: none; }
+.archon switch:checked slider { background: @on_accent; }
+
+/* sheets, log, toast */
+.scrim { background: alpha(@bg0, 0.78); }
+.sheet { background: @surface; border: 1px solid @border; border-radius: 14px; box-shadow: 0 8px 24px alpha(@shadow, 0.28); }
+.sb { padding: 28px 28px 24px; }
+.sf { padding: 16px 28px; border-top: 1px solid @border; }
+.pl { border: 1px solid @border; border-radius: 12px; background: @bg1; padding: 4px 16px; font-size: 13px; }
+.pl .row { padding: 11px 0; }
+.code { font-size: 12px; background: @bg0; border: 1px solid @border; border-radius: 12px; }
+.code textview, .code text, .draw textview, .draw text { font-size: 12px; background: none; color: @fg2; caret-color: transparent; }
+.code textview { padding: 16px 18px; }
+.draw { background: @bg1; border-top: 1px solid @border; box-shadow: 0 -4px 16px alpha(@shadow, 0.2); }
+.draw .hd { padding: 10px 24px; border-bottom: 1px solid @border; }
+.draw textview { padding: 16px 24px; }
+.toast { background: @elevated; border: 1px solid @faint; border-radius: 22px; padding: 10px 20px; font-size: 13px; }
+.sk { background: @elevated; border-radius: 8px; animation: pulse 1.2s ease-in-out infinite alternate; }
+@keyframes pulse { to { opacity: 0.55; } }
+.fresh { animation: arrive 220ms ease-out; }
+@keyframes arrive { from { opacity: 0; } to { opacity: 1; } }
+
+.archon scrollbar { background: none; border: none; }
+.archon scrollbar slider { min-width: 5px; min-height: 5px; border-radius: 4px; background: @faint; border: 3px solid transparent; background-clip: padding-box; }
+.archon scrollbar slider:hover { background: @fg3; background-clip: padding-box; }
+.archon scrollbar trough { background: none; border: none; }
+.archon undershoot, .archon overshoot, .archon junction { background: none; border: none; box-shadow: none; }
+tooltip.background { background: @elevated; border: 1px solid @border; border-radius: 8px; color: @fg; }
+tooltip label { color: @fg; }
+
+
+/* the banner */
+.art { background: @elevated; border-radius: 0 13px 13px 0; }
+.pip { min-width: 24px; min-height: 24px; padding: 0; border: none; background: none; box-shadow: none; }
+.pip box { min-width: 8px; min-height: 8px; margin: 8px; border-radius: 4px; background: @faint; }
+.pip.on box { min-width: 20px; margin: 8px 2px; background: @accent; }

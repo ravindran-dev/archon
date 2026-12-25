@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS events (
     flag_reason TEXT
 );
 CREATE INDEX IF NOT EXISTS events_build_id ON events(build_id);
+CREATE TABLE IF NOT EXISTS build_capture (
+    build_id INTEGER PRIMARY KEY REFERENCES builds(id),
+    observed INTEGER NOT NULL CHECK (observed >= 0),
+    lost     INTEGER NOT NULL CHECK (lost >= 0)
+);
 ";
 
 impl EventStore {
@@ -112,6 +117,25 @@ impl EventStore {
         Ok(())
     }
 
+    /// Save the final count for reports with a complete observation window.
+    /// An absent row leaves interrupted monitoring distinguishable.
+    pub fn record_capture(
+        &self,
+        build_id: i64,
+        observed: usize,
+        lost: u64,
+    ) -> Result<(), StoreError> {
+        let observed = i64::try_from(observed)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        let lost = i64::try_from(lost)
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        self.conn.execute(
+            "INSERT INTO build_capture (build_id, observed, lost) VALUES (?1, ?2, ?3)",
+            params![build_id, observed, lost],
+        )?;
+        Ok(())
+    }
+
     pub fn events_for_build(&self, build_id: i64) -> Result<Vec<StoredEvent>, StoreError> {
         let mut stmt = self.conn.prepare(
             "SELECT kind, pid, timestamp_ns, comm, path, open_flags, addr_v4, port, flag_reason \
@@ -155,6 +179,22 @@ mod tests {
         ev.path[..path.len()].copy_from_slice(path.as_bytes());
         ev.path_len = path.len() as u16;
         ev
+    }
+
+    #[test]
+    fn capture_summary_persists_lost_events() {
+        let store = EventStore::open_in_memory().unwrap();
+        let build = store.start_build("loss-fixture", 0).unwrap();
+        store.record_capture(build, 50, 12).unwrap();
+        let counts: (i64, i64) = store
+            .conn
+            .query_row(
+                "SELECT observed, lost FROM build_capture WHERE build_id = ?",
+                [build],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(counts, (50, 12));
     }
 
     #[test]

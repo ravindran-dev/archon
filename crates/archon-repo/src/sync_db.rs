@@ -1,11 +1,14 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use archon_types::PackageMeta;
 
 use crate::desc::{self, DescParseError};
+
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_DESC_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncDbError {
@@ -14,7 +17,7 @@ pub enum SyncDbError {
         path: String,
         source: std::io::Error,
     },
-    #[error("unsupported compression in {path} (expected gzip, zstd, xz, or plain tar)")]
+    #[error("unsupported compression in {path} (expected gzip, zstd, or plain tar)")]
     UnknownCompression { path: String },
     #[error("bad desc entry {entry} in {path}: {source}")]
     BadDesc {
@@ -52,11 +55,8 @@ impl SyncDb {
             path: path.display().to_string(),
             source,
         };
-        let mut raw = Vec::new();
-        File::open(path)
-            .and_then(|mut f| f.read_to_end(&mut raw))
-            .map_err(io_err)?;
-        Self::from_tar_bytes(&name, &raw).map_err(|e| match e {
+        let file = File::open(path).map_err(io_err)?;
+        Self::from_reader(&name, BufReader::new(file)).map_err(|e| match e {
             LoadError::Io(source) => io_err(source),
             LoadError::UnknownCompression => SyncDbError::UnknownCompression {
                 path: path.display().to_string(),
@@ -72,26 +72,34 @@ impl SyncDb {
     /// Parse a sync db from raw (possibly compressed) tar bytes. Split out
     /// from [`SyncDb::load`] so tests can feed in-memory fixture tarballs.
     pub fn from_tar_bytes(name: &str, raw: &[u8]) -> Result<Self, LoadError> {
-        let decompressed: Vec<u8> = match raw {
-            [0x1f, 0x8b, ..] => {
-                let mut out = Vec::new();
-                flate2::read::GzDecoder::new(raw).read_to_end(&mut out)?;
-                out
+        Self::from_reader(name, raw)
+    }
+
+    fn from_reader(name: &str, mut raw: impl BufRead) -> Result<Self, LoadError> {
+        let reader: Box<dyn Read + '_> = match raw.fill_buf()? {
+            [0x1f, 0x8b, ..] => Box::new(flate2::read::GzDecoder::new(raw)),
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => {
+                let mut decoder = zstd::stream::read::Decoder::with_buffer(raw)?;
+                decoder.window_log_max(27)?;
+                Box::new(decoder)
             }
-            [0x28, 0xb5, 0x2f, 0xfd, ..] => zstd::stream::decode_all(raw)?,
-            // ustar magic at offset 257 marks a plain tar.
-            _ if raw.len() > 262 && &raw[257..262] == b"ustar" => raw.to_vec(),
+            header if header.get(257..262) == Some(b"ustar") => Box::new(raw),
             _ => return Err(LoadError::UnknownCompression),
         };
-
         let mut packages = HashMap::new();
-        let mut provides_index: HashMap<String, Vec<String>> = HashMap::new();
-        let mut archive = tar::Archive::new(decompressed.as_slice());
+        let mut archive = tar::Archive::new(reader.take(MAX_ARCHIVE_BYTES));
         for entry in archive.entries()? {
             let mut entry = entry?;
             let entry_path = entry.path()?.display().to_string();
             if !entry_path.ends_with("/desc") {
                 continue;
+            }
+            if entry.size() > MAX_DESC_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("oversized package description: {entry_path}"),
+                )
+                .into());
             }
             let mut contents = String::new();
             entry.read_to_string(&mut contents)?;
@@ -99,19 +107,19 @@ impl SyncDb {
                 entry: entry_path,
                 source,
             })?;
-            for provide in &pkg.provides {
-                provides_index
-                    .entry(provide.name.clone())
-                    .or_default()
-                    .push(pkg.name.clone());
-            }
             packages.insert(pkg.name.clone(), pkg);
         }
-        Ok(SyncDb {
-            name: name.to_owned(),
-            packages,
-            provides_index,
-        })
+        if archive.into_inner().limit() == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "sync database exceeds the uncompressed size limit",
+            )
+            .into());
+        }
+        Ok(Self::from_packages(
+            name.to_owned(),
+            packages.into_values().collect(),
+        ))
     }
 
     /// Rebuilds a `SyncDb` from an already-parsed package list — the
@@ -201,6 +209,23 @@ mod tests {
 
     fn desc(name: &str, version: &str, extra: &str) -> String {
         format!("%NAME%\n{name}\n\n%VERSION%\n{version}\n\n{extra}")
+    }
+
+    #[test]
+    fn rejects_oversized_package_descriptions() {
+        let data = vec![b'x'; MAX_DESC_BYTES as usize + 1];
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        archive
+            .append_data(&mut header, "foo-1/desc", data.as_slice())
+            .unwrap();
+        assert!(matches!(
+            SyncDb::from_tar_bytes("core", &archive.into_inner().unwrap()),
+            Err(LoadError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
     }
 
     #[test]

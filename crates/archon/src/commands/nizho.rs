@@ -9,7 +9,7 @@ pub fn dispatch(command: &Command) -> Option<Result<()>> {
         return None;
     }
     let request: Value = match command {
-        Command::Search { term, all } => json!({"command":"search","query":term,"all":all}),
+        Command::Search { term, all, select: false } => json!({"command":"search","query":term,"all":all}),
         Command::List { dry_run: false, .. } => json!({"command":"installed"}),
         Command::Repos(options) if !options.dry_run => json!({"command":"repositories"}),
         Command::History(options) if !options.dry_run => json!({"command":"history"}),
@@ -34,7 +34,7 @@ pub fn dispatch(command: &Command) -> Option<Result<()>> {
             native: false,
             ..
         } => json!({"command":"install","packages":packages,"dry_run":true,"yes":false}),
-        Command::Upgrade(options) => {
+        Command::Upgrade { options, watch: false } => {
             json!({"command":"update","dry_run":options.dry_run,"yes":options.yes})
         }
         // Never fall through to a live native mutation on an immutable host.

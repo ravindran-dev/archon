@@ -8,21 +8,17 @@
 //!
 //! The build runs in two stages so network access can be scoped tightly:
 //!
-//! 1. [`BuildStage::Fetch`] — `makepkg --nobuild`: download and extract
-//!    sources declared in `source=()`. Network is allowed (nothing else
-//!    can be fetched without it); filesystem writes are still confined to
-//!    the package directory.
-//! 2. [`BuildStage::Build`] — `makepkg --noextract`: run `build()` and
-//!    `package()` against what Stage 1 already fetched. Network is fully
-//!    unshared — a compromised build script has no egress at all here.
-//!
-//! Both stages skip `makepkg`'s own dependency install (`--nodeps`):
-//! archon's resolver already routed `depends`/`makedepends` through
-//! `pacman -S` before the sandbox ever starts, so nothing inside the
-//! sandbox needs to invoke pacman or touch the system package database.
+//! 1. [`BuildStage::Fetch`] downloads declared sources using a generated
+//!    recipe in an isolated workspace. It never evaluates the package recipe.
+//! 2. [`BuildStage::Build`] uses `makepkg --holdver` in a private network
+//!    namespace. It verifies fetched sources, checks installed dependencies,
+//!    and performs extraction, preparation, build and packaging offline.
 
+mod disk;
 mod policy;
 mod runner;
+mod sources;
 
+pub use disk::BuildDiskBudget;
 pub use policy::SandboxPolicy;
-pub use runner::{BuildStage, SandboxError, SandboxRunner};
+pub use runner::{BuildStage, SandboxError, SandboxRunner, limit_build_cgroup};

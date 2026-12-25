@@ -69,7 +69,8 @@ fn run_monitored(dir: &Path, pkg_name: &str) -> Result<()> {
     // chown a user-controlled tree from the privileged parent.
     let store = install::open_monitor_store()?;
 
-    let report = install::run_monitored_build(&mut monitor, &store, dir, pkg_name, &privileges)?;
+    let report =
+        install::run_monitored_build(&mut monitor, &store, dir, pkg_name, &privileges, false)?;
     crate::ui::print_report(&report);
 
     if report.is_clean() {

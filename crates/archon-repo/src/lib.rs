@@ -9,7 +9,7 @@
 //! Reading is read-only and needs no privileges, so this crate is safe to
 //! run on a live system.
 
-mod cache;
+pub mod cache;
 pub mod deb_index;
 mod desc;
 mod local_db;
@@ -150,9 +150,9 @@ impl OfficialRepos {
             .map(|p| SyncDb::load(p))
             .collect::<Result<Vec<_>, _>>()?;
         if let Some((path, fingerprint)) = cache_path.zip(fingerprint) {
-            let snapshot: Snapshot = dbs
+            let snapshot: Vec<(&str, Vec<&PackageMeta>)> = dbs
                 .iter()
-                .map(|db| (db.name.clone(), db.packages().cloned().collect()))
+                .map(|db| (db.name.as_str(), db.packages().collect()))
                 .collect();
             cache::write(path, fingerprint, &snapshot);
         }

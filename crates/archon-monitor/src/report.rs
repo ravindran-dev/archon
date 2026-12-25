@@ -14,12 +14,13 @@ pub struct FlaggedEvent {
 pub struct BuildReport {
     pub package: String,
     pub total_events: usize,
+    pub lost_events: u64,
     pub flagged: Vec<FlaggedEvent>,
 }
 
 impl BuildReport {
     pub fn is_clean(&self) -> bool {
-        self.total_events > 0 && self.flagged.is_empty()
+        self.total_events > 0 && self.lost_events == 0 && self.flagged.is_empty()
     }
 }
 
@@ -27,6 +28,13 @@ impl std::fmt::Display for BuildReport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "Build report for {}", self.package)?;
         writeln!(f, "  {} syscall event(s) observed", self.total_events)?;
+        if self.lost_events > 0 {
+            writeln!(
+                f,
+                "  monitoring inconclusive: {} event(s) lost; installation blocked",
+                self.lost_events
+            )?;
+        }
         if self.total_events == 0 && self.flagged.is_empty() {
             writeln!(
                 f,
@@ -38,7 +46,9 @@ impl std::fmt::Display for BuildReport {
             writeln!(f, "  no policy violations — nothing flagged")?;
             return Ok(());
         }
-        writeln!(f, "  {} event(s) FLAGGED:", self.flagged.len())?;
+        if !self.flagged.is_empty() {
+            writeln!(f, "  {} event(s) FLAGGED:", self.flagged.len())?;
+        }
         for flagged in &self.flagged {
             writeln!(
                 f,
@@ -63,6 +73,7 @@ mod tests {
         let report = BuildReport {
             package: "scanner".into(),
             total_events: 0,
+            lost_events: 0,
             flagged: vec![],
         };
         assert!(
@@ -77,6 +88,7 @@ mod tests {
         let report = BuildReport {
             package: "tty-clock".into(),
             total_events: 42,
+            lost_events: 0,
             flagged: vec![],
         };
         assert!(report.is_clean());
@@ -86,11 +98,24 @@ mod tests {
     }
 
     #[test]
+    fn lost_events_block_installation_even_after_observation() {
+        let report = BuildReport {
+            package: "demo".into(),
+            total_events: 10,
+            lost_events: 3,
+            flagged: vec![],
+        };
+        assert!(!report.is_clean());
+        assert!(report.to_string().contains("3 event(s) lost"));
+    }
+
+    #[test]
     fn flagged_report_lists_reasons() {
         let event = SyscallEvent::zeroed(EventKind::Exec);
         let report = BuildReport {
             package: "evil-pkg".into(),
             total_events: 10,
+            lost_events: 0,
             flagged: vec![FlaggedEvent {
                 event,
                 reason: FlagReason::UnexpectedExec {

@@ -1,19 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Bubblewrap invocation policy for one build stage.
 ///
-/// Every stage shares the same shape: the host root is bound read-only so
-/// the toolchain (gcc, make, pacman's db for `makepkg`'s dependency
-/// sanity-check, ...) stays visible, and only `pkg_dir` — the AUR
-/// package's clone directory, which becomes the parent of `$srcdir` and
-/// `$pkgdir` once `makepkg` runs — is writable. `/home` and `/root` are
-/// masked with tmpfs *before* `pkg_dir` is rebound on top, so a build
-/// script can't read other users' files even though the rest of `/` is
-/// visible; if `pkg_dir` happens to live outside `/home` this mask simply
-/// doesn't apply to it.
-///
-/// User, PID, IPC, UTS, and cgroup namespaces are always unshared; network
-/// is the only namespace toggled per stage, via `allow_network`.
+/// Fetch starts with an empty root and mounts only the Arch toolchain and
+/// configuration needed by source tools. Offline builds retain the host
+/// toolchain and dependency paths read-only for native build compatibility.
+/// Both stages use private temporary mounts and a writable package directory.
 pub struct SandboxPolicy {
     pub pkg_dir: PathBuf,
     pub allow_network: bool,
@@ -31,6 +23,14 @@ impl SandboxPolicy {
 
     /// Build the full `bwrap` argument list ending in `--` plus `command`.
     pub fn bwrap_args(&self, command: &[String]) -> Vec<String> {
+        self.bwrap_args_with_sources(command, None)
+    }
+
+    pub(crate) fn bwrap_args_with_sources(
+        &self,
+        command: &[String],
+        sources: Option<&Path>,
+    ) -> Vec<String> {
         let pkg = self.pkg_dir.to_string_lossy().into_owned();
         let mut args: Vec<String> = vec![
             "--die-with-parent".into(),
@@ -55,35 +55,49 @@ impl SandboxPolicy {
         if !self.allow_network {
             args.push("--unshare-net".into());
         }
-        // Bind order matters: bwrap applies mounts in sequence, and each
-        // later mount overrides earlier ones at the same path. The whole
-        // host must be bound *first* so it forms the base layer; the
-        // virtual /proc, /dev, /tmp mounts are then layered on top of it
-        // (reversing this would let the plain host /dev — bound read-only,
-        // where writes to /dev/null then fail with EPERM — silently
-        // shadow our sandboxed devtmpfs instead of the other way around).
         args.extend(["--cap-drop".into(), "ALL".into()]);
-        // Whole host visible read-only: toolchain, headers, pacman db.
-        args.extend(["--ro-bind".into(), "/".into(), "/".into()]);
-        args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(String::from));
-        // Mask other users' homes and root's home before re-exposing just
-        // the build directory, in case it happens to live under /home.
-        args.extend(["--tmpfs".into(), "/home".into()]);
-        args.extend(["--tmpfs".into(), "/root".into()]);
-        // Mask /run too: it isn't a home directory, but GnuPG's agent and
-        // keyboxd sockets live under /run/user/<uid>/gnupg/ regardless of
-        // $HOME, and that path was still the *host's* real, unmasked /run
-        // — so a sandboxed `gpg` silently talked to the real user's
-        // already-running agent instead of anything scoped to the build
-        // directory (confirmed live: `gpg --list-keys` inside the sandbox
-        // showed the real user's actual imported keys from unrelated past
-        // builds, not an empty keyring). Masking /run forces gpg to spin
-        // up its own agent rooted at $HOME/.gnupg like the isolation was
-        // always meant to imply. /etc/resolv.conf on this system is a
-        // real file rather than a /run symlink, so this doesn't cost DNS
-        // resolution during the networked Fetch stage.
-        args.extend(["--tmpfs".into(), "/run".into()]);
+        if self.allow_network {
+            args.extend(["--ro-bind", "/usr", "/usr"].map(String::from));
+            for (target, link) in [
+                ("usr/bin", "/bin"),
+                ("usr/bin", "/sbin"),
+                ("usr/lib", "/lib"),
+                ("usr/lib", "/lib64"),
+            ] {
+                args.extend(["--symlink", target, link].map(String::from));
+            }
+            // Bind resolv.conf by its resolved source even when the host
+            // keeps it under /run. Leave host runtime sockets out.
+            for path in [
+                "/etc/ca-certificates",
+                "/etc/group",
+                "/etc/hosts",
+                "/etc/ld.so.cache",
+                "/etc/localtime",
+                "/etc/makepkg.conf",
+                "/etc/makepkg.conf.d",
+                "/etc/nsswitch.conf",
+                "/etc/passwd",
+                "/etc/resolv.conf",
+                "/etc/ssl/cert.pem",
+                "/etc/ssl/certs",
+                "/etc/ssl/openssl.cnf",
+            ] {
+                args.extend(["--ro-bind-try", path, path].map(String::from));
+            }
+        } else {
+            // Apply the base mount before the private device and temp mounts.
+            args.extend(["--ro-bind", "/", "/"].map(String::from));
+        }
+        args.extend(["--proc", "/proc", "--dev", "/dev"].map(String::from));
+        for path in ["/tmp", "/home", "/root", "/run", "/var/tmp"] {
+            args.extend(["--tmpfs", path].map(String::from));
+        }
         args.extend(["--bind".into(), pkg.clone(), pkg.clone()]);
+        if let Some(path) = sources {
+            let path = path.to_string_lossy().into_owned();
+            args.extend(["--bind".into(), path.clone(), path]);
+        }
         args.extend(["--chdir".into(), pkg.clone()]);
         args.push("--clearenv".into());
         for (key, value) in self.base_env() {
@@ -182,8 +196,23 @@ mod tests {
     }
 
     #[test]
+    fn fetch_uses_only_selected_host_mounts() {
+        let args = SandboxPolicy::new("/tmp/pkg", true).bwrap_args(&["makepkg".into()]);
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/usr", "/usr"]));
+        assert!(
+            args.windows(3)
+                .any(|w| w == ["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"])
+        );
+        for path in ["/", "/etc", "/etc/ssl", "/var", "/srv", "/opt"] {
+            assert!(!args.windows(3).any(|w| {
+                matches!(w[0].as_str(), "--ro-bind" | "--ro-bind-try") && w[1] == path
+            }));
+        }
+    }
+
+    #[test]
     fn root_is_read_only() {
-        let policy = SandboxPolicy::new("/tmp/pkg", true);
+        let policy = SandboxPolicy::new("/tmp/pkg", false);
         let args = policy.bwrap_args(&["makepkg".into()]);
         let pos = args.iter().position(|a| a == "--ro-bind").unwrap();
         assert_eq!(args[pos + 1], "/");
@@ -198,7 +227,7 @@ mod tests {
     /// (which in turn made makepkg misreport an unrelated BUILDDIR error).
     #[test]
     fn root_bind_precedes_virtual_mounts() {
-        let policy = SandboxPolicy::new("/tmp/pkg", true);
+        let policy = SandboxPolicy::new("/tmp/pkg", false);
         let args = policy.bwrap_args(&["makepkg".into()]);
         let ro_bind_pos = args.iter().position(|a| a == "--ro-bind").unwrap();
         for virtual_mount in ["--dev", "--proc"] {

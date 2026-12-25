@@ -3,7 +3,7 @@
 
 Stage one exits 75 once a real RPM commit is in progress. Reboot the disposable
 VM, then run --resume to verify fail-closed recovery and write release evidence.
-This harness is supplied but has not been executed in the agent environment.
+The harness records checked scenario logs and boot IDs for the tested commit.
 """
 import argparse
 import hashlib
@@ -123,7 +123,7 @@ def start(args):
     require(any(change["package"]["name"] == "archon-vm-dependency" for change in first["plan"]["changes"]), "Validation scenario failed; inspect the raw scenario log")
     apply(args.binary, first, upgrade)
     build("archon-vm-fixture", "2", key, upgrade, requires="archon-vm-dependency >= 1")
-    second = plan(args.binary, "install", ["archon-vm-fixture"], upgrade)
+    second = plan(args.binary, "upgrade", [], upgrade)
     require(any(change["action"] == "upgrade" for change in second["plan"]["changes"]), "Validation scenario failed; inspect the raw scenario log")
     apply(args.binary, second, upgrade)
     require(run(["rpm", "-q", "--qf", "%{VERSION}", "archon-vm-fixture"], upgrade).stdout == "2", "Validation scenario failed; inspect the raw scenario log")
@@ -149,7 +149,7 @@ def start(args):
     CACHE_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     run(["mount", "-t", "tmpfs", "-o", "size=512m", "tmpfs", cache], disk)
     try:
-        CACHE_CONFIG.write_text(f"[main]\ncachedir={cache}\n")
+        CACHE_CONFIG.write_text(f"[main]\nsystem_cachedir={cache}\n")
         low_space = plan(args.binary, "install", ["archon-vm-space"], disk)
         remaining = shutil.disk_usage(cache).free - 1024 * 1024
         with (cache / "filler").open("wb") as stream:

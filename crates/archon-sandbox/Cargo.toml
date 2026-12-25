@@ -9,3 +9,4 @@ repository.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 libc = { workspace = true }
+tempfile = { workspace = true }

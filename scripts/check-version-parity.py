@@ -7,6 +7,8 @@ import shutil
 import subprocess
 import tempfile
 
+import cargo_artifacts
+
 ROOT = Path(__file__).resolve().parents[1]
 VERSIONS = ['1', '1.0', '1.0-1', '1.0-2', '1.0.a', '1.0a', '1.0rc1', '1.0~rc1',
             '1.0~rc2', '1.0+git', '1..0', '01', '1:1', '2:0', '1.0-1.2', '1.0-1.1',
@@ -37,9 +39,8 @@ with tempfile.TemporaryDirectory(prefix='archon-vercmp-') as directory:
     source = Path(directory) / 'main.rs'
     source.write_text(PROBE)
     binary = Path(directory) / 'probe'
-    library = max((ROOT / 'target/debug/deps').glob('libarchon_types-*.rlib'), key=lambda p: p.stat().st_mtime)
-    subprocess.run(['rustc', '--edition=2024', str(source), '-L', f'dependency={ROOT / "target/debug/deps"}',
-                    '--extern', f'archon_types={library}', '-o', str(binary)], check=True)
+    flags = cargo_artifacts.flags(ROOT, ['archon_types'])
+    subprocess.run(['rustc', '--edition=2024', str(source), *flags, '-o', str(binary)], check=True)
     for backend in ['alpm', 'dpkg'] if args.backend == 'both' else [args.backend]:
         native = shutil.which('vercmp' if backend == 'alpm' else 'dpkg')
         if not native:

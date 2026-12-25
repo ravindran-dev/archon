@@ -31,11 +31,18 @@ archon-sandbox = { workspace = true }
 archon-monitor = { workspace = true }
 archon-monitor-common = { workspace = true }
 archon-distro = { workspace = true }
+flate2 = { workspace = true }
+quick-xml = { workspace = true }
+reqwest = { workspace = true }
+log = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }
 env_logger = { workspace = true }
 indicatif = { workspace = true }
+vt100 = "0.15"
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 serde_json = { workspace = true }
 serde = { workspace = true }
 tempfile = { workspace = true }

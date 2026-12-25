@@ -16,12 +16,14 @@
 //! before the next fingerprint check catches it — the same staleness
 //! window `pacman -Sy`-before-`pacman -S` already has.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, BufWriter, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+
+const MAX_SNAPSHOT: u64 = 128 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint(Vec<(String, u64, u32, u64, u64, i64, i64)>);
@@ -79,7 +81,26 @@ pub fn try_read<T: serde::de::DeserializeOwned>(
     cache_path: &Path,
     current: &Fingerprint,
 ) -> Option<T> {
-    let bytes = std::fs::read(cache_path).ok()?;
+    let file = std::fs::File::open(cache_path).ok()?;
+    let mut input = BufReader::new(file);
+    let mut bytes = Vec::new();
+    if input
+        .fill_buf()
+        .ok()?
+        .starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+    {
+        zstd::stream::read::Decoder::with_buffer(input)
+            .ok()?
+            .take(MAX_SNAPSHOT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+    } else {
+        // Existing JSON snapshots remain usable until the native databases change.
+        input.take(MAX_SNAPSHOT + 1).read_to_end(&mut bytes).ok()?;
+    }
+    if bytes.len() as u64 > MAX_SNAPSHOT {
+        return None;
+    }
     let cached: CacheFile<T> = serde_json::from_slice(&bytes).ok()?;
     (&cached.fingerprint == current).then_some(cached.data)
 }
@@ -96,15 +117,20 @@ pub fn write<T: Serialize>(cache_path: &Path, fingerprint: Fingerprint, data: &T
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    let Ok(bytes) = serde_json::to_vec(&CacheFile { fingerprint, data }) else {
-        return;
-    };
     // A unique private file prevents concurrent writers from truncating each
     // other's output or following a planted predictable .tmp symlink.
     let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
         return;
     };
-    if tmp.write_all(&bytes).is_ok() {
+    let Ok(encoder) = zstd::stream::write::Encoder::new(tmp.as_file_mut(), 1) else {
+        return;
+    };
+    let mut writer = BufWriter::new(encoder);
+    if serde_json::to_writer(&mut writer, &CacheFile { fingerprint, data }).is_ok()
+        && writer
+            .into_inner()
+            .is_ok_and(|encoder| encoder.finish().is_ok())
+    {
         let _ = tmp.persist(cache_path);
     }
 }
@@ -121,6 +147,24 @@ mod tests {
         write(&cache_path, fp.clone(), &vec![1, 2, 3]);
         let got: Option<Vec<i32>> = try_read(&cache_path, &fp);
         assert_eq!(got, Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn reads_legacy_json_and_writes_compact_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let fp = Fingerprint(vec![]);
+        let metadata = "metadata value".repeat(1024);
+        let legacy = serde_json::to_vec(&CacheFile {
+            fingerprint: fp.clone(),
+            data: &metadata,
+        })
+        .unwrap();
+        std::fs::write(&path, &legacy).unwrap();
+        assert_eq!(try_read::<String>(&path, &fp), Some(metadata.clone()));
+        write(&path, fp.clone(), &metadata);
+        assert!(std::fs::metadata(&path).unwrap().len() < legacy.len() as u64 / 4);
+        assert_eq!(try_read::<String>(&path, &fp), Some(metadata));
     }
 
     #[test]

@@ -40,6 +40,17 @@ pub struct AurPackage {
     /// `archon search` ranks by.
     #[serde(default)]
     pub popularity: f64,
+    /// Absent when nobody maintains the recipe any more.
+    pub maintainer: Option<String>,
+    #[serde(rename = "URL")]
+    pub url: Option<String>,
+    /// Unix time of the last change to the recipe.
+    #[serde(default)]
+    pub last_modified: i64,
+    #[serde(default)]
+    pub license: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +174,11 @@ mod tests {
             out_of_date: None,
             num_votes: 0,
             popularity: 0.0,
+            maintainer: None,
+            url: None,
+            last_modified: 0,
+            license: vec![],
+            keywords: vec![],
         };
         let err = pkg.into_meta().unwrap_err();
         assert!(err.to_string().contains("broken"), "got: {err}");

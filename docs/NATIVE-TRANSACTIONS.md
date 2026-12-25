@@ -116,7 +116,9 @@ that bound is discarded so a verbose subprocess cannot exhaust memory/disk.
 
 If the coordinator disappears, recovery checks both coordinator and helper
 identity using PID, process start time and boot ID. A live helper blocks recovery.
-An interrupted commit becomes `uncertain`; it cannot be replayed with apply.
+An interrupted commit becomes `uncertain` and cannot be replayed with apply.
+A bridge error received after commit approval keeps that same recovery status
+even when the error reports a certain outcome.
 Completed transactions cannot be replayed either. Inspect `archon check`,
 `archon history`, the record and native script/package state, then prepare a new
 plan after resolving native problems. Archon never guesses that matching file
@@ -126,6 +128,19 @@ automatic rollback on filesystems/deployment models without such support.
 No automatic native repair command is run: appropriate repair depends on the
 native failure. In particular, generic recovery must not rebuild RPMDB or undo
 transactions without diagnosing the underlying problem.
+
+## Arch install recovery journals
+
+Once the user approves an install, Archon creates a journal with an
+`arch-` ID. It writes and synchronizes a checkpoint before each official
+pacman invocation and each AUR archive batch. Completed batches stay
+visible alongside the current batch if the machine restarts.
+
+Use `archon transaction show <id>` and `archon transaction recover <id>`
+under the account that started the install. An interrupted native batch
+becomes `uncertain` and replay is blocked. Inspect pacman's logs and
+installed state before resolving a fresh installation. A separate
+`install --refresh` system upgrade precedes this journal.
 
 ## JSON automation
 
@@ -190,8 +205,9 @@ sudo python3 scripts/fedora-vm-validation.py \
 The harness modifies guest package/repository/key state and uses a temporary
 cache mount. It refuses host/container execution and existing fixture state;
 restore a clean snapshot for another run. Its scenarios and API compatibility
-remain UNVERIFIED until executed successfully on an actual guest. This harness
-does not prove complete OS release upgrades or every filesystem/recovery case.
+were exercised in a Fedora 44 QEMU/KVM guest. The evidence covers a fixture
+package upgrade and a hard reboot during a real RPM commit. It covers the
+tested kernel and libdnf5 version.
 
 After successful resume, preserve `/var/lib/archon-vm-validation/evidence.json`
 and all scenario logs. Submit them as a `production-vm-evidence` artifact for

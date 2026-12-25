@@ -6,13 +6,21 @@ use std::collections::HashSet;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub const HELPER: &str = "/usr/local/libexec/archon-install-helper";
+/// Installed by `archon setup-helper`.
+const LOCAL_HELPER: &str = "/usr/local/libexec/archon-install-helper";
+/// Part of a distribution's Archon package: there is nothing to set up.
+const PACKAGED_HELPER: &str = "/usr/lib/archon/archon-install-helper";
+/// Printed by helpers that also accept a caller elevated through polkit.
+pub const PKEXEC_SUPPORT: &str = "archon-install-pkexec 1";
+pub const TRANSPORT_VERSION: &str = "archon-install-transport 1";
 pub const MAGIC: &[u8; 8] = b"ARCHON1\n";
 pub const MAX_PACKAGES: u32 = 128;
 pub const MAX_PACKAGE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -20,6 +28,46 @@ pub const MAX_SIGNATURE_BYTES: u64 = 1024 * 1024;
 const MAX_TRANSACTION_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const DISK_RESERVE: u64 = 256 * 1024 * 1024;
 pub static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The install data channel uses the Linux abstract socket namespace.
+pub fn transport_address(nonce: &str) -> Result<SocketAddr> {
+    ensure!(
+        nonce.len() == 36
+            && nonce.bytes().enumerate().all(|(idx, byte)| {
+                if matches!(idx, 8 | 13 | 18 | 23) {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                }
+            }),
+        "invalid package transport nonce"
+    );
+    Ok(SocketAddr::from_abstract_name(format!(
+        "archon-install-{nonce}"
+    ))?)
+}
+
+pub fn verify_transport_peer(stream: &UnixStream, uid: u32) -> Result<()> {
+    let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut credentials as *mut libc::ucred).cast(),
+            &mut length,
+        )
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    ensure!(
+        length as usize == std::mem::size_of::<libc::ucred>() && credentials.uid == uid,
+        "unexpected package transport peer"
+    );
+    Ok(())
+}
 
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
@@ -32,15 +80,36 @@ pub fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"@._+:-".contains(&c))
 }
 
+/// The helper that belongs to this Archon. One in /usr/bin came with the package
+/// and so did its helper; any other Archon uses the copy the user set up.
+pub fn helper() -> &'static str {
+    let own = std::env::current_exe().unwrap_or_default();
+    helper_for(&own, Path::new(PACKAGED_HELPER).exists())
+}
+
+fn helper_for(executable: &Path, packaged: bool) -> &'static str {
+    if packaged && executable.parent() == Some(Path::new("/usr/bin")) {
+        PACKAGED_HELPER
+    } else {
+        LOCAL_HELPER
+    }
+}
+
+/// True when this Archon is updated by the system's package manager.
+pub fn packaged() -> bool {
+    helper() == PACKAGED_HELPER
+}
+
 /// Every parent must be administrator-controlled, including the executable.
 pub fn check_helper() -> Result<()> {
-    let path = Path::new(HELPER);
+    let helper = helper();
+    let path = Path::new(helper);
     let mut component = PathBuf::from("/");
     let parts: Vec<_> = path.components().skip(1).collect();
     for (index, part) in parts.iter().enumerate() {
         component.push(part);
         let metadata = std::fs::symlink_metadata(&component).with_context(|| {
-            format!("installation helper is not securely installed at {HELPER}; run `archon setup-helper` after building the companion helper")
+            format!("installation helper is not securely installed at {helper}; run `archon setup-helper` after building the companion helper")
         })?;
         ensure!(
             !metadata.file_type().is_symlink()
@@ -57,6 +126,24 @@ pub fn check_helper() -> Result<()> {
         } else {
             ensure!(metadata.is_dir(), "helper parent is not a directory");
         }
+    }
+    let probe = std::process::Command::new(path)
+        .arg("--transport-version")
+        .output()
+        .context("cannot query the administrator-installed package helper")?;
+    ensure!(
+        probe.status.success() && probe.stdout == format!("{TRANSPORT_VERSION}\n").as_bytes(),
+        "the package helper needs an update; run `archon setup-helper` with the current companion binary"
+    );
+    if crate::elevate::graphical() {
+        let probe = std::process::Command::new(path)
+            .arg("--pkexec-support")
+            .output()
+            .context("cannot query the administrator-installed package helper")?;
+        ensure!(
+            probe.status.success() && probe.stdout == format!("{PKEXEC_SUPPORT}\n").as_bytes(),
+            "the package helper needs an update before the store can use it; run `archon setup-helper`"
+        );
     }
     Ok(())
 }
@@ -99,6 +186,10 @@ pub fn prepare_root() -> Result<PathBuf> {
 /// Install an already-built helper with the system's trusted `install` tool.
 /// This only copies bytes; it never executes the candidate helper as root.
 pub fn install_helper(source: &Path) -> Result<()> {
+    if packaged() {
+        // nothing to copy: the package manager owns it
+        return check_helper();
+    }
     let source = source
         .canonicalize()
         .context("cannot locate helper binary")?;
@@ -107,20 +198,10 @@ pub fn install_helper(source: &Path) -> Result<()> {
         file.metadata()?.is_file(),
         "helper source is not a regular file"
     );
-    let status = std::process::Command::new("sudo")
-        .args([
-            "--",
-            "/usr/bin/install",
-            "-D",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            "-m",
-            "0755",
-        ])
+    let status = crate::elevate::command("/usr/bin/install")
+        .args(["-D", "-o", "root", "-g", "root", "-m", "0755"])
         .arg(&source)
-        .arg(HELPER)
+        .arg(LOCAL_HELPER)
         .status()
         .context("cannot run administrator setup; install helper manually as documented")?;
     ensure!(
@@ -317,6 +398,18 @@ fn read_array<const N: usize>(reader: &mut impl Read) -> Result<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_packaged_archon_uses_the_packaged_helper() {
+        for (executable, packaged, helper) in [
+            ("/usr/bin/archon", true, PACKAGED_HELPER),
+            ("/usr/bin/archon", false, LOCAL_HELPER),
+            ("/home/me/.local/bin/archon", true, LOCAL_HELPER),
+            ("/usr/local/bin/archon", true, LOCAL_HELPER),
+        ] {
+            assert_eq!(helper_for(Path::new(executable), packaged), helper);
+        }
+    }
     fn message(name: &str, signature: bool) -> Vec<u8> {
         let mut bytes = MAGIC.to_vec();
         bytes.extend(1u32.to_le_bytes());
@@ -331,6 +424,20 @@ mod tests {
         }
         bytes
     }
+    #[test]
+    fn abstract_transport_validates_nonce_and_peer() {
+        assert!(transport_address("/tmp/package").is_err());
+        assert!(transport_address("--stdin").is_err());
+        let id = std::fs::read_to_string("/proc/sys/kernel/random/uuid").unwrap();
+        let addr = transport_address(id.trim()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
+        let _client = UnixStream::connect_addr(&addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let uid = unsafe { libc::geteuid() };
+        assert!(verify_transport_peer(&server, uid).is_ok());
+        assert!(verify_transport_peer(&server, uid ^ 1).is_err());
+    }
+
     #[test]
     fn signed_transaction_is_private_and_keeps_adjacent_signature() {
         let root = tempfile::tempdir().unwrap();

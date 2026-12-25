@@ -9,6 +9,8 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import cargo_artifacts
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get('ARCHON_AUDIT_BIN', ROOT / 'target/debug/archon'))
 DIRECT = False
@@ -39,7 +41,7 @@ def run_case(case):
 import json, os, pathlib, sys
 if '--version' in sys.argv:
     print('bubblewrap fixture'); sys.exit(0)
-if '--noextract' in sys.argv:
+if '--holdver' in sys.argv:
     if os.environ['FIXTURE_CASE'] == 'build-failure': sys.exit(7)
     if os.environ['FIXTURE_CASE'] != 'missing-artifact':
         dest = pathlib.Path(sys.argv[sys.argv.index('--chdir') + 1])
@@ -248,14 +250,14 @@ pub fn audit_unmonitored_install() -> Result<()> {
         app.meta.package_base = Some("suite".into());
         let mut library = app.clone();
         library.meta.name = "fixture-lib".into();
-        build_aur_packages_with_installer(&aur, &[library, app], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[library, app], &FixtureInstaller, None)
     } else if std::env::var("FIXTURE_CASE").as_deref() == Ok("dependency-chain") {
         let mut dependency = pkg.clone();
         dependency.meta.name = "z-lib".into();
         dependency.meta.package_base = Some("z-lib".into());
-        build_aur_packages_with_installer(&aur, &[dependency, pkg], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[dependency, pkg], &FixtureInstaller, None)
     } else {
-        build_aur_packages_with_installer(&aur, &[pkg], &FixtureInstaller)
+        build_aur_packages_with_installer(&aur, &[pkg], &FixtureInstaller, None)
     }
 }
 """
@@ -263,7 +265,12 @@ pub fn audit_unmonitored_install() -> Result<()> {
         wrapper = entry_wrapper
     (directory / 'install.rs').write_text(production + wrapper)
     modules = ''.join(f'#[path = {json.dumps(str(src / (name + ".rs")))}] mod {name};\n'
-                      for name in ['build_lock', 'archive', 'color', 'correction', 'pgp', 'search', 'spinner', 'srcinfo', 'ui'])
+                      for name in ['build_lock', 'archive', 'color', 'correction', 'pgp', 'search', 'spinner', 'srcinfo', 'telemetry', 'transaction_state', 'ui'])
+    # Load tui.rs through Rust's ordinary module lookup so its nested modules
+    # resolve relative to the tui directory.
+    (directory / 'tui.rs').write_text((src / 'tui.rs').read_text())
+    (directory / 'tui').symlink_to(src / 'tui', target_is_directory=True)
+    modules += 'mod tui;\n'
     modules += ('#[cfg(test)] extern crate self as audit_test;\n'
                 f'#[path = {json.dumps(str(src / "handoff.rs"))}] mod handoff;\nmod commands {{\n'
                 f'#[path = {json.dumps(str(directory / "install.rs"))}] pub mod install;\n'
@@ -271,25 +278,14 @@ pub fn audit_unmonitored_install() -> Result<()> {
                 f'#[path = {json.dumps(str(src / "commands/native.rs"))}] pub mod native;\n'
                 '}\nfn main() -> anyhow::Result<()> { commands::install::audit_unmonitored_install() }\n')
     (directory / 'main.rs').write_text(modules)
-    deps = Path(os.environ.get('ARCHON_AUDIT_DEPS', ROOT / 'target/debug/deps'))
     manifest = tomllib.loads((ROOT / 'crates/archon/Cargo.toml').read_text())
     output = directory / 'direct-install'
-    command = ['rustc', '--edition=2024', '--cfg', 'test', '-Adead_code', str(directory / 'main.rs'),
-               '-L', f'dependency={deps}', '-o', str(output)]
-    for dependency in manifest['dependencies']:
-        name = dependency.replace('-', '_')
-        libraries = sorted(deps.glob(f'lib{name}-*.rlib'), key=lambda p: p.stat().st_mtime)
-        if not libraries:
-            raise RuntimeError(f'Build archon first; compiled dependency missing: {name}')
-        command += ['--extern', f'{name}={libraries[-1]}']
-    for name in ['serde_json']:
-        libraries = sorted(deps.glob(f'lib{name}-*.rlib'), key=lambda p: p.stat().st_mtime)
-        if libraries:
-            command += ['--extern', f'{name}={libraries[-1]}']
-    libraries = sorted(deps.glob('libtempfile-*.rlib'), key=lambda p: p.stat().st_mtime)
-    if libraries:
-        command += ['--extern', f'tempfile={libraries[-1]}']
-    subprocess.run(command, check=True)
+    dependencies = [name.replace('-', '_') for name in manifest['dependencies']]
+    command = ['rustc', '--edition=2024', '--cfg', 'test', '-Adead_code',
+               str(directory / 'main.rs'), '-o', str(output)]
+    command += cargo_artifacts.flags(ROOT, dependencies, artifacts=os.environ.get('ARCHON_AUDIT_ARTIFACTS'))
+    env = dict(os.environ, CARGO_PKG_VERSION="audit")
+    subprocess.run(command, check=True, env=env)
     return output
 
 if __name__ == '__main__':

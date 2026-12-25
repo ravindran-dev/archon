@@ -44,6 +44,8 @@
 
 #![no_std]
 #![no_main]
+#![feature(core_intrinsics)]
+#![allow(internal_features)]
 
 use aya_ebpf::{
     helpers::{
@@ -51,7 +53,7 @@ use aya_ebpf::{
         bpf_ktime_get_ns, bpf_probe_read_user, bpf_probe_read_user_str_bytes,
     },
     macros::{map, tracepoint},
-    maps::{Array, RingBuf},
+    maps::{Array, PerCpuArray, RingBuf},
     programs::TracePointContext,
 };
 use archon_monitor_common::{EventKind, SyscallEvent, PATH_LEN};
@@ -63,6 +65,11 @@ use archon_monitor_common::{EventKind, SyscallEvent, PATH_LEN};
 /// before userspace finishes setup.
 #[map]
 static TARGET_CGROUP: Array<u64> = Array::with_max_entries(1, 0);
+
+// Count each candidate even when the ring is full. Userspace compares
+// the per-build delta with the number of valid records it consumed.
+#[map]
+static EVENTS_ATTEMPTED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 /// Events flow to userspace here. 256 KiB comfortably absorbs a burst of
 /// `openat` calls (e.g. a `make -j` build) between userspace poll ticks.
@@ -197,10 +204,14 @@ fn emit_path_event(kind: EventKind, tgid: u32, path_ptr: *const u8) {
 /// `SyscallEvent` (dominated by the 256-byte path buffer) off the eBPF
 /// stack entirely, which is capped at 512 bytes per frame by the verifier.
 fn with_reserved_event(kind: EventKind, tgid: u32, fill: impl FnOnce(&mut SyscallEvent)) {
+    if let Some(counter) = EVENTS_ATTEMPTED.get_ptr_mut(0) {
+        unsafe {
+            core::intrinsics::atomic_xadd::<u64, u64, { core::intrinsics::AtomicOrdering::Relaxed }>(
+                counter, 1,
+            );
+        }
+    }
     let Some(mut entry) = EVENTS.reserve::<SyscallEvent>(0) else {
-        // Ring buffer full: drop the event rather than block the build.
-        // Phase 3's report surfaces a dropped-event count so this is
-        // visible, not silently lossy.
         return;
     };
     let event = entry.write(SyscallEvent::zeroed(kind));

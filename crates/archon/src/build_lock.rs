@@ -1,6 +1,7 @@
 //! Advisory locks on directory descriptors: no stale lockfiles to remove.
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -10,11 +11,11 @@ pub struct BuildLock(File);
 
 impl BuildLock {
     pub fn acquire(directory: &Path) -> Result<Self> {
-        let file = File::open(directory)
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(directory)
             .with_context(|| format!("cannot open build directory {}", directory.display()))?;
-        if !file.metadata()?.is_dir() {
-            bail!("build path is not a directory: {}", directory.display());
-        }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
             if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -40,6 +41,19 @@ impl Drop for BuildLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rejects_special_files_and_symlinked_lock_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        assert!(BuildLock::acquire(&link).is_err());
+
+        let fifo = dir.path().join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        assert!(BuildLock::acquire(&fifo).is_err());
+    }
+
     #[test]
     fn concurrent_builds_are_refused_and_lock_is_released_on_drop() {
         let dir = tempfile::tempdir().unwrap();

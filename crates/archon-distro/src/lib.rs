@@ -158,7 +158,16 @@ fn parse_os_release(contents: &str) -> std::collections::HashMap<String, String>
         .lines()
         .filter_map(|line| {
             let (key, value) = line.split_once('=')?;
-            let value = value.trim().trim_matches('"');
+            let value = value.trim();
+            let value = value
+                .strip_prefix('"')
+                .and_then(|value| value.strip_suffix('"'))
+                .or_else(|| {
+                    value
+                        .strip_prefix('\'')
+                        .and_then(|value| value.strip_suffix('\''))
+                })
+                .unwrap_or(value);
             Some((key.trim().to_string(), value.to_string()))
         })
         .collect()
@@ -167,6 +176,14 @@ fn parse_os_release(contents: &str) -> std::collections::HashMap<String, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gentoo_with_single_quoted_os_release_fields_is_supported() {
+        assert_eq!(
+            Distro::from_os_release("NAME='Gentoo'\nID='gentoo'\nVERSION_ID='2.18'\n"),
+            Distro::Gentoo
+        );
+    }
 
     #[test]
     fn arkaos_never_selects_live_fedora_backend() {
