@@ -557,6 +557,20 @@ fn explain(kind: Kind, text: &str) -> Failure {
             "helper",
             "AUR apps need a one-time setup on this computer before they can be installed.",
         )
+    } else if has(&["Build stage failed"])
+        && has(&[
+            "dial tcp",
+            "Could not resolve host",
+            "Temporary failure in name resolution",
+            "failed to lookup address",
+            "EAI_AGAIN",
+            "ENOTFOUND",
+        ])
+    {
+        (
+            "offline_build",
+            "Its AUR recipe downloads more files while it builds. Archon builds apps without internet to keep you safe, so this one cannot be built. If the AUR has a version ending in -bin, install that one.",
+        )
     } else if has(&["The requested URL returned error: 404"]) {
         (
             "outdated",
@@ -993,6 +1007,13 @@ mod tests {
         assert_eq!(
             code("Build stage failed for x: makepkg exited with 4"),
             "build"
+        );
+        // yay: Go modules are downloaded while it compiles
+        assert_eq!(
+            code(
+                "dial tcp: lookup proxy.golang.org: connection refused\nBuild stage failed for yay: makepkg exited with 4"
+            ),
+            "offline_build"
         );
         assert_eq!(code("something else"), "failed");
     }

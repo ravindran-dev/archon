@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,35 @@ impl BuildDiskBudget {
             bytes,
             next_check: Instant::now(),
         })
+    }
+
+    /// makepkg locks its `pkg` directory while it compiles and leaves it locked
+    /// when that fails. Makes it readable again, so the next try can be measured.
+    pub fn unlock_leftover(checkout: &Path) -> io::Result<()> {
+        let opened = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(checkout.join("pkg"));
+        let directory = match opened {
+            Ok(directory) => directory,
+            // no earlier build, or not a directory: nothing of makepkg's
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ELOOP | libc::ENOTDIR)
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if directory.metadata()?.mode() & 0o777 == 0o111 {
+            fs::set_permissions(
+                format!("/proc/self/fd/{}", directory.as_raw_fd()),
+                fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn check_due(&mut self, checkout: &Path, sources: Option<&Path>) -> io::Result<()> {
@@ -153,6 +182,30 @@ impl Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_build_does_not_block_the_next_one() {
+        let checkout = tempfile::tempdir().unwrap();
+        BuildDiskBudget::unlock_leftover(checkout.path()).unwrap();
+        let pkg = checkout.path().join("pkg");
+        fs::create_dir(&pkg).unwrap();
+        fs::set_permissions(&pkg, fs::Permissions::from_mode(0o111)).unwrap();
+        BuildDiskBudget::unlock_leftover(checkout.path()).unwrap();
+        BuildDiskBudget::new()
+            .unwrap()
+            .check(checkout.path(), None)
+            .unwrap();
+
+        // never through a link a recipe left there
+        let other = tempfile::tempdir().unwrap();
+        fs::set_permissions(other.path(), fs::Permissions::from_mode(0o111)).unwrap();
+        fs::remove_dir(&pkg).unwrap();
+        std::os::unix::fs::symlink(other.path(), &pkg).unwrap();
+        BuildDiskBudget::unlock_leftover(checkout.path()).unwrap();
+        let mode = fs::metadata(other.path()).unwrap().mode() & 0o777;
+        fs::set_permissions(other.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(mode, 0o111);
+    }
 
     #[test]
     fn counts_both_workspace_roots_and_ignores_link_targets() {

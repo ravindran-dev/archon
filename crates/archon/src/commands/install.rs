@@ -954,6 +954,7 @@ pub(crate) fn build_in_sandbox(
     pkg_name: &str,
 ) -> Result<()> {
     let mut disk = BuildDiskBudget::new()?;
+    BuildDiskBudget::unlock_leftover(pkg_dir)?;
     disk.check_due(pkg_dir, None)?;
     crate::pgp::import_build_keys(pkg_dir);
     for stage in [BuildStage::Fetch, BuildStage::Build] {
@@ -983,13 +984,15 @@ pub(crate) fn build_in_sandbox(
                 Ok(())
             })
             .context("failed to wait on sandboxed build")?;
-        disk.check(pkg_dir, sources.as_deref())?;
         let output = capture.finish()?;
         if !status.success() {
             spinner.fail(format!("{failure} {pkg_name}"));
             subprocess::print_if_nonempty(&output);
             bail!("{stage:?} stage failed for {pkg_name}: makepkg exited with {status}");
         }
+        // only now: a failed build leaves its pkg directory unreadable, which
+        // would hide why it failed
+        disk.check(pkg_dir, sources.as_deref())?;
         spinner.success(format!("{completed} {pkg_name}"));
     }
     Ok(())
@@ -1266,6 +1269,7 @@ pub(crate) fn run_monitored_build(
     use_srcinfo: bool,
 ) -> Result<BuildReport> {
     let mut disk = BuildDiskBudget::new()?;
+    BuildDiskBudget::unlock_leftover(dest)?;
     disk.check_due(dest, None)?;
     // Preparation also crosses the sandbox boundary as the build user.
     // Never touch a package-controlled .gnupg from the privileged parent.
@@ -1369,7 +1373,6 @@ pub(crate) fn run_monitored_build(
             &mut total_events,
             &mut flagged,
         )?;
-        disk.check(dest, sources.as_deref())?;
         let output = capture.finish()?;
 
         if !status.success() {
@@ -1377,6 +1380,9 @@ pub(crate) fn run_monitored_build(
             subprocess::print_if_nonempty(&output);
             bail!("{stage:?} stage failed for {pkg_name}: makepkg exited with {status}");
         }
+        // only now: a failed build leaves its pkg directory unreadable, which
+        // would hide why it failed
+        disk.check(dest, sources.as_deref())?;
         if stage == BuildStage::Build {
             spinner.success(format!(
                 "{completed} {pkg_name} · {total_events} events observed"
