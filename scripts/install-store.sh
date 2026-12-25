@@ -15,6 +15,12 @@ for program in archon archon-install-helper archon-store; do
 done
 data=crates/archon-store/data
 install -Dm644 "$data/org.dmon.Archon.svg" "$prefix/share/icons/hicolor/scalable/apps/org.dmon.Archon.svg"
+# an index from before would hide the new icon
+icons=$prefix/share/icons/hicolor
+if [ -f "$icons/icon-theme.cache" ]; then
+    gtk-update-icon-cache -q -f -t "$icons" || rm -f "$icons/icon-theme.cache"
+fi
+touch "$icons"
 install -d "$prefix/share/applications"
 # the desktop may not have PREFIX/bin on its PATH
 sed "s|^Exec=archon-store|Exec=\"$prefix/bin/archon-store\"|" "$data/org.dmon.Archon.desktop" \
