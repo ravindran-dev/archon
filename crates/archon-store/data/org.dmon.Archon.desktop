@@ -1,0 +1,21 @@
+[Desktop Entry]
+Type=Application
+Name=Archon
+GenericName=App Store
+Comment=Find, install and update apps from Arch and the AUR
+Exec=archon-store
+Icon=org.dmon.Archon
+Categories=System;PackageManager;
+Keywords=Store;Software;Apps;Packages;Install;Update;AUR;pacman;
+Terminal=false
+StartupNotify=true
+StartupWMClass=org.dmon.Archon
+Actions=updates;installed;
+
+[Desktop Action updates]
+Name=Updates
+Exec=archon-store page updates
+
+[Desktop Action installed]
+Name=Installed apps
+Exec=archon-store page installed

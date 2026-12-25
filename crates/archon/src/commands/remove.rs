@@ -10,8 +10,6 @@
 //! version?) and the same plan/confirm UX `install` uses, so removing
 //! feels consistent with installing rather than bolted on.
 
-use std::process::Command;
-
 use anyhow::{Context, Result, bail};
 use archon_distro::Distro;
 
@@ -125,8 +123,7 @@ pub fn run(packages: &[String], dry_run: bool, yes: bool) -> Result<()> {
 
     let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
     println!("{}", color::dim(&format!("pacman -Rs {}", names.join(" "))));
-    let status = Command::new("sudo")
-        .arg("pacman")
+    let status = crate::elevate::pacman()
         .arg("-Rs")
         .args(&names)
         .status()

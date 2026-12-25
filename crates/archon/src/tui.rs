@@ -70,18 +70,20 @@ struct Theme {
 
 impl Theme {
     fn current() -> Self {
-        let color = |tone| {
-            if crate::color::allows_color() {
+        let color = |name, tone| {
+            if let Some((r, g, b)) = crate::color::dmon(name) {
+                Style::new().fg(Color::Rgb(r, g, b))
+            } else if crate::color::allows_color() {
                 Style::new().fg(tone)
             } else {
                 Style::new()
             }
         };
         Self {
-            accent: color(Color::Cyan),
-            good: color(Color::Green),
-            warning: color(Color::Yellow),
-            error: color(Color::Red),
+            accent: color("accent", Color::Cyan),
+            good: color("success", Color::Green),
+            warning: color("warning", Color::Yellow),
+            error: color("error", Color::Red),
             muted: Style::new().dim(),
             strong: Style::new().bold(),
         }

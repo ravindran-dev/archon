@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-mod terminal;
+pub mod terminal;
 use anyhow::Result;
 use archon_distro::Distro;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -53,11 +53,13 @@ impl Journal {
     }
 }
 
-fn tone(rgb: (u8, u8, u8), fallback: Color) -> Style {
+/// The Dmon theme's colour `name`; elsewhere Archon's own.
+fn tone(name: &str, rgb: (u8, u8, u8), fallback: Color) -> Style {
     if !crate::color::allows_color() {
         return Style::default();
     }
     let truecolor = std::env::var("COLORTERM").is_ok_and(|s| s == "truecolor" || s == "24bit");
+    let rgb = crate::color::dmon(name).unwrap_or(rgb);
     Style::default().fg(if truecolor {
         Color::Rgb(rgb.0, rgb.1, rgb.2)
     } else {
@@ -245,11 +247,11 @@ impl View {
         cmd: Option<&str>,
         native: Option<&NativeTerminal>,
     ) -> Rect {
-        let aqua = tone((127, 210, 203), Color::Cyan);
-        let rose = tone((209, 150, 166), Color::Magenta);
-        let lime = tone((186, 226, 140), Color::Green);
-        let gold = tone((241, 210, 127), Color::Yellow);
-        let blue = tone((137, 193, 230), Color::Blue);
+        let aqua = tone("accent", (127, 210, 203), Color::Cyan);
+        let rose = tone("magenta", (209, 150, 166), Color::Magenta);
+        let lime = tone("success", (186, 226, 140), Color::Green);
+        let gold = tone("warning", (241, 210, 127), Color::Yellow);
+        let blue = tone("info", (137, 193, 230), Color::Blue);
         let muted = Style::default().dim();
         let panel = |title: &str, style: Style| {
             Block::bordered()
@@ -549,13 +551,14 @@ impl View {
             } else {
                 prompt.trim()
             };
-            let border = tone((126, 156, 166), Color::Cyan);
-            let primary = tone((222, 232, 235), Color::Reset);
+            let border = tone("accent", (126, 156, 166), Color::Cyan);
+            let primary = tone("fg", (222, 232, 235), Color::Reset);
             let surface = if crate::color::allows_color()
                 && std::env::var("COLORTERM")
                     .is_ok_and(|v| matches!(v.as_str(), "truecolor" | "24bit"))
             {
-                Style::default().bg(Color::Rgb(23, 31, 37))
+                let (r, g, b) = crate::color::dmon("surface").unwrap_or((23, 31, 37));
+                Style::default().bg(Color::Rgb(r, g, b))
             } else {
                 Style::default()
             };

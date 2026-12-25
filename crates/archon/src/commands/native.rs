@@ -73,7 +73,9 @@ pub fn run(operation: Operation, packages: &[String], dry_run: bool, yes: bool) 
     let (program, args) = argv
         .split_first()
         .context("adapter returned an empty command")?;
-    let mut command = if root {
+    let mut command = if root && crate::elevate::graphical() && program == "pacman" {
+        crate::elevate::pacman()
+    } else if root {
         let mut command = Command::new("sudo");
         command.args(["--", program]);
         command

@@ -1,0 +1,23 @@
+[
+  { "id": "camera", "name": "Dmon Camera", "summary": "Photos, video and document scans", "icon": "org.dmon.Camera", "category": "photo-video", "package": "dmon-camera", "open": ["dmon-camera"] },
+  { "id": "clock", "name": "Dmon Clock", "summary": "World time, alarms, stopwatch and timer", "icon": "org.dmon.Clock", "category": "utilities", "package": "dmon-clock", "open": ["dmon-clock"] },
+  { "id": "jarvis", "name": "Dmon Jarvis", "summary": "Ask by voice or text, answered on this computer", "icon": "dmon-jarvis", "category": "utilities", "open": ["dmon-jarvis"] },
+  { "id": "gaming", "name": "Dmon Gaming Hub", "summary": "Start games and tune how they run", "icon": "dmon-gaming", "category": "games", "open": ["dmon", "gaming"] },
+  { "id": "files", "name": "Dmon Files", "summary": "Browse files, drives and shares", "icon": "dmon-files", "category": "utilities", "open": ["dmon-files"] },
+  { "id": "plus", "name": "Dmon Plus", "summary": "Connect your phone: files, clipboard and notifications", "icon": "dmon-plus", "category": "utilities", "package": "dmon-plus", "desktop": "org.dmon.Plus.desktop" },
+  { "id": "control", "name": "Dmon Control", "summary": "Command hub, settings and power", "icon": "preferences-desktop", "category": "system", "open": ["@popup", "hub"] },
+  { "id": "studio", "name": "Dmon Studio", "summary": "Wallpapers and backgrounds", "icon": "preferences-desktop-wallpaper", "category": "graphics", "open": ["@popup", "wallpaper"] },
+  { "id": "themes", "name": "Dmon Themes", "summary": "Twelve looks for the whole desktop", "icon": "preferences-desktop-theme", "category": "system", "open": ["@popup", "themes"] },
+  { "id": "clip", "name": "Dmon Clip", "summary": "Everything you copied, ready to paste again", "icon": "edit-paste", "category": "utilities", "open": ["@popup", "clipboard"] },
+  { "id": "capture", "name": "Dmon Capture", "summary": "Screenshot of an area", "icon": "applets-screenshooter", "category": "utilities", "open": ["@sway/screenshot.sh", "area"] },
+  { "id": "recorder", "name": "Screen recorder", "summary": "Record the screen, an area or one window", "icon": "media-record", "category": "photo-video", "open": ["@popup", "tools", "record"] },
+  { "id": "grab", "name": "Text grab", "summary": "Copy text from anything on the screen", "icon": "edit-find", "category": "utilities", "open": ["@sway/text-grab.sh"] },
+  { "id": "focus", "name": "Focus mode", "summary": "Timer, muted alerts and blocked sites", "icon": "preferences-system-time", "category": "productivity", "open": ["@popup", "focus"] },
+  { "id": "shield", "name": "Dmon Shield", "summary": "Firewall, security updates and open ports", "icon": "security-high", "category": "security", "open": ["@popup", "shield"] },
+  { "id": "permissions", "name": "App permissions", "summary": "Who may use the camera, microphone and files", "icon": "preferences-system-privacy", "category": "security", "open": ["@popup", "tools", "privacy"] },
+  { "id": "restore", "name": "Restore points", "summary": "Go back to before an update", "icon": "document-open-recent", "category": "system", "open": ["@popup", "tools", "restore"] },
+  { "id": "screens", "name": "Screens", "summary": "Arrange and remember monitors", "icon": "video-display", "category": "system", "open": ["@popup", "tools", "screens"] },
+  { "id": "access", "name": "Accessibility", "summary": "Text size, magnifier and screen reader", "icon": "preferences-desktop-accessibility", "category": "system", "open": ["@popup", "tools", "access"] },
+  { "id": "doctor", "name": "Hotspot doctor", "summary": "Finds why phones are slow or offline", "icon": "network-wireless", "category": "system", "open": ["@popup", "tools", "doctor"] },
+  { "id": "ai-usage", "name": "AI usage", "summary": "How much of your AI plans is left", "icon": "utilities-system-monitor", "category": "develop", "open": ["ai-usage-popup"] }
+]

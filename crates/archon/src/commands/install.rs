@@ -739,20 +739,71 @@ fn official_install_targets<'a>(
         .collect()
 }
 
+/// What to tell pacman, so that it records dependencies as dependencies and can
+/// remove them again with the app. Naming a package marks it as wanted for itself.
+/// `alone` is what pacman would install when asked only for the requested ones.
+fn pacman_targets<'a>(
+    pkgs: &[PlannedPackage],
+    names: &[&'a str],
+    alone: impl FnOnce(&[&'a str]) -> Option<Vec<String>>,
+) -> (Vec<&'a str>, bool) {
+    let requested: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| {
+            pkgs.iter()
+                .any(|p| p.meta.name == *name && p.required_by.is_empty())
+        })
+        .collect();
+    if requested.is_empty() {
+        return (names.to_vec(), true); // all of it is for an AUR package
+    }
+    if requested.len() < names.len()
+        && let Some(mut chosen) = alone(&requested)
+    {
+        let mut planned = names.to_vec();
+        planned.sort_unstable();
+        chosen.sort_unstable();
+        if planned == chosen {
+            return (requested, false);
+        }
+    }
+    (names.to_vec(), false) // exactly what was approved
+}
+
+fn pacman_choice(names: &[&str]) -> Option<Vec<String>> {
+    let out = Command::new("pacman")
+        .args(["-S", "--print", "--print-format", "%n", "--needed", "--"])
+        .args(names)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text.lines().map(str::to_string).collect())
+}
+
 fn install_official(pkgs: &[PlannedPackage], names: &[&str]) -> Result<()> {
+    let (targets, dependencies) = pacman_targets(pkgs, names, pacman_choice);
+    let options: &[&str] = if dependencies {
+        &["-S", "--needed", "--asdeps", "--"]
+    } else {
+        &["-S", "--needed", "--"]
+    };
     println!(
         "{}",
-        color::dim(&format!("pacman -S --needed -- {}", names.join(" ")))
+        color::dim(&format!(
+            "pacman {} {}",
+            options.join(" "),
+            targets.join(" ")
+        ))
     );
     if let Some(p) = pkgs.iter().find(|p| p.meta.name == names[0]) {
         crate::telemetry::package(&p.meta);
     }
     crate::telemetry::stage("Native package transaction");
-    let status = Command::new("sudo")
-        .arg("pacman")
-        .arg("-S")
-        .args(["--needed", "--"])
-        .args(names)
+    let status = crate::elevate::pacman()
+        .args(options)
+        .args(targets)
         .status()
         .context("failed to execute pacman (is it installed and in PATH?)")?;
     if !status.success() {
@@ -1570,6 +1621,31 @@ mod tests {
             },
             required_by: vec![],
         }
+    }
+
+    #[test]
+    fn dependencies_are_recorded_as_dependencies() {
+        let mut library = package("library");
+        library.required_by = vec!["app".into()];
+        let plan = [library, package("app")];
+        let names = ["library", "app"];
+        let same = |_: &[&str]| Some(vec!["app".to_string(), "library".to_string()]);
+        assert_eq!(pacman_targets(&plan, &names, same), (vec!["app"], false));
+        // pacman would choose something else, or cannot say: name what was approved
+        let other = |_: &[&str]| Some(vec!["app".to_string(), "library-ng".to_string()]);
+        assert_eq!(
+            pacman_targets(&plan, &names, other),
+            (names.to_vec(), false)
+        );
+        assert_eq!(
+            pacman_targets(&plan, &names, |_| None),
+            (names.to_vec(), false)
+        );
+        // only an AUR package needs it
+        assert_eq!(
+            pacman_targets(&plan, &["library"], |_| unreachable!()),
+            (vec!["library"], true)
+        );
     }
 
     #[test]

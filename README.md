@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/archon-horizontal-on-dark.svg">
+  <img alt="Archon package manager" src="assets/archon-horizontal-on-light.svg" width="360">
+</picture>
+
 # archon
 
 [![Crates.io](https://img.shields.io/crates/v/archon-cli.svg?logo=rust)](https://crates.io/crates/archon-cli)
@@ -80,6 +85,32 @@ root explicitly, or `--yes` to skip confirmation. Run it as your normal user.
 The update builds GitHub source, including changes not yet released on crates.io.
 If you use the privileged AUR helper, run `archon setup-helper` afterward to
 refresh its trusted copy. `archon upgrade` continues to upgrade system packages.
+
+### The app store window
+
+`archon-store` is Archon as an app store for the Dmon desktop: one place for the
+official repositories and the AUR, with categories, search, updates, progress and
+the build recipe before an AUR app is built. It needs GTK 3 (`gtk3`).
+
+```sh
+scripts/install-store.sh           # archon, its helper and the store, into ~/.local
+archon-store                       # or: archon-store page updates
+                                   #     archon-store app obs-studio
+                                   #     archon-store search krita
+```
+
+- It takes its colours, font and motion setting from the active Dmon theme and
+  changes with it. Archon's full-screen terminal views use the theme's colours too.
+- Installed games open in the Dmon Gaming Hub, on their own page.
+- pacman runs through polkit, so the desktop's own password window asks; the store
+  never sees the password. AUR apps are built first, and it asks when the build is done.
+- `archon self-update` does not update the window; run the script again for that.
+
+The window holds no package logic. It talks to `archon store serve`: one JSON object
+per line on stdin (`{"id": 1, "method": "search", "params": {"query": "krita"}}`),
+one per answer on stdout (`{"id": 1, "result": ...}` or `{"id": 1, "error": ...}`),
+and lines with `"event"` when jobs or packages change. `archon store call METHOD JSON`
+asks once. Jobs keep running when the window is closed.
 
 ## Quick start
 

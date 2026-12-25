@@ -1,5 +1,7 @@
 //! Administrator-installed receiver. The optional transport nonce grants no filesystem or command access.
 #![allow(dead_code)] // Shared protocol module also exposes the client setup path.
+#[path = "../elevate.rs"]
+mod elevate;
 #[path = "../handoff.rs"]
 mod handoff;
 
@@ -27,6 +29,10 @@ fn main() -> anyhow::Result<()> {
         println!("{}", handoff::TRANSPORT_VERSION);
         return Ok(());
     }
+    if args.len() == 1 && args[0] == "--pkexec-support" {
+        println!("{}", handoff::PKEXEC_SUPPORT);
+        return Ok(());
+    }
     let transport = match args.as_slice() {
         [] => None,
         [flag, nonce] if flag == "--transport" => Some(handoff::transport_address(
@@ -50,7 +56,9 @@ fn main() -> anyhow::Result<()> {
     }
     let base = handoff::prepare_root()?;
     let transaction = if let Some(address) = transport {
-        let from = std::env::var("SUDO_UID")
+        // Both variables are set by the elevation tool itself, never inherited.
+        let from = std::env::var("PKEXEC_UID")
+            .or_else(|_| std::env::var("SUDO_UID"))
             .ok()
             .map(|value| value.parse::<u32>())
             .transpose()?
@@ -96,7 +104,10 @@ fn pacman_command(pacman: &Path, packages: &[PathBuf], terminal: File) -> Comman
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8")
         .env("HOME", "/root")
-        .args(["--config", "/etc/pacman.conf", "-U", "--needed", "--"])
+        .args(["--config", "/etc/pacman.conf"])
+        // The store reads the output as lines; bars would overwrite each other.
+        .args(std::env::var_os("PKEXEC_UID").map(|_| "--noprogressbar"))
+        .args(["-U", "--needed", "--"])
         .args(packages)
         // Helper stdin carries the package transaction; pacman must read its
         // confirmation response from the caller's controlling terminal.

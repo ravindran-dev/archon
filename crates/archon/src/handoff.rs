@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Context, Result, bail, ensure};
 
 pub const HELPER: &str = "/usr/local/libexec/archon-install-helper";
+/// Printed by helpers that also accept a caller elevated through polkit.
+pub const PKEXEC_SUPPORT: &str = "archon-install-pkexec 1";
 pub const TRANSPORT_VERSION: &str = "archon-install-transport 1";
 pub const MAGIC: &[u8; 8] = b"ARCHON1\n";
 pub const MAX_PACKAGES: u32 = 128;
@@ -109,6 +111,16 @@ pub fn check_helper() -> Result<()> {
         probe.status.success() && probe.stdout == format!("{TRANSPORT_VERSION}\n").as_bytes(),
         "the package helper needs an update; run `archon setup-helper` with the current companion binary"
     );
+    if crate::elevate::graphical() {
+        let probe = std::process::Command::new(path)
+            .arg("--pkexec-support")
+            .output()
+            .context("cannot query the administrator-installed package helper")?;
+        ensure!(
+            probe.status.success() && probe.stdout == format!("{PKEXEC_SUPPORT}\n").as_bytes(),
+            "the package helper needs an update before the store can use it; run `archon setup-helper`"
+        );
+    }
     Ok(())
 }
 
@@ -158,18 +170,8 @@ pub fn install_helper(source: &Path) -> Result<()> {
         file.metadata()?.is_file(),
         "helper source is not a regular file"
     );
-    let status = std::process::Command::new("sudo")
-        .args([
-            "--",
-            "/usr/bin/install",
-            "-D",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            "-m",
-            "0755",
-        ])
+    let status = crate::elevate::command("/usr/bin/install")
+        .args(["-D", "-o", "root", "-g", "root", "-m", "0755"])
         .arg(&source)
         .arg(HELPER)
         .status()

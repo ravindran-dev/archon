@@ -31,6 +31,10 @@ archon-sandbox = { workspace = true }
 archon-monitor = { workspace = true }
 archon-monitor-common = { workspace = true }
 archon-distro = { workspace = true }
+flate2 = { workspace = true }
+quick-xml = { workspace = true }
+reqwest = { workspace = true }
+log = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 libc = { workspace = true }

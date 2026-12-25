@@ -178,9 +178,7 @@ fn send_to_helper(archives: &[PackageArchive]) -> Result<()> {
         command.env_remove("SUDO_UID");
         command
     } else {
-        let mut command = Command::new("/usr/bin/sudo");
-        command.args(["--", crate::handoff::HELPER]);
-        command
+        crate::elevate::command(crate::handoff::HELPER)
     };
     let nonce = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let nonce = nonce.trim();

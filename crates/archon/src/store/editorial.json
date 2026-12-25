@@ -1,0 +1,88 @@
+{
+  "popular": [
+    { "package": "firefox", "headline": "A browser on your side", "text": "Blocks many trackers from the start and keeps your tabs in order." },
+    { "package": "vlc", "headline": "Plays nearly everything", "text": "Films, music, discs and streams, without hunting for codecs." },
+    { "package": "steam", "headline": "Your games, in one library", "text": "Buy, install and play, with Proton for many Windows games." },
+    { "package": "gimp", "headline": "Edit any picture", "text": "Retouch, cut out, combine and paint with layers and masks." },
+    { "package": "libreoffice-fresh", "headline": "Letters, sheets and slides", "text": "A full office suite that also opens Microsoft Office files." },
+    { "package": "chromium", "headline": "The open browser behind many others", "text": "Fast, familiar, and built from open source." },
+    { "package": "obs-studio", "headline": "Record and stream your screen", "text": "Mix your screen, camera and sound into one scene, then record it or go live." },
+    { "package": "inkscape", "headline": "Draw without limits of size", "text": "Logos, icons and posters as vectors that stay sharp." },
+    { "package": "thunderbird", "headline": "All your mail in one place", "text": "Several accounts, calendars and contacts in one window." },
+    { "package": "discord", "headline": "Talk with your people", "text": "Text, voice and video for friends, games and communities." },
+    { "package": "audacity", "headline": "Record and clean up sound", "text": "Cut, mix and repair audio on as many tracks as you need." },
+    { "package": "qbittorrent", "headline": "Torrents without the ads", "text": "A tidy client with search, queues and remote control." },
+    { "package": "kdenlive", "headline": "Cut your own film", "text": "Many tracks, effects and titles in a video editor made for Linux." },
+    { "package": "keepassxc", "headline": "One password to remember", "text": "Keeps the others in an encrypted file that stays with you." },
+    { "package": "lutris", "headline": "Every game, one launcher", "text": "Brings games from many stores and systems together." },
+    { "package": "krita", "headline": "Paint like you mean it", "text": "Natural brushes for illustrators and comic artists, ready for a drawing tablet." },
+    { "package": "obsidian", "headline": "Notes that link together", "text": "Plain Markdown files on your computer, connected like thoughts." },
+    { "package": "telegram-desktop", "headline": "Messages on every device", "text": "Chats, groups and large files, in step with your phone." },
+    { "package": "signal-desktop", "headline": "Private by default", "text": "End-to-end encrypted messages and calls, linked to your phone." },
+    { "package": "blender", "headline": "Build whole worlds in 3D", "text": "Model, sculpt, animate and render, then cut the film in the same program." },
+    { "package": "visual-studio-code-bin", "headline": "The editor with everything", "text": "Code, debug and use Git, with extensions for nearly any language." },
+    { "package": "google-chrome", "headline": "Google’s own browser", "text": "Your bookmarks, tabs and passwords from your other devices." },
+    { "package": "ventoy-bin", "headline": "One USB stick, many systems", "text": "Copy ISO files onto it and choose one when you start the computer." },
+    { "package": "spotify", "headline": "Your music, on your desktop", "text": "Playlists, podcasts and albums from your Spotify account." },
+    { "package": "brave-bin", "headline": "Browse without the ads", "text": "Blocks ads and trackers from the first page." },
+    { "package": "zoom", "headline": "Join the meeting", "text": "Video calls, screen sharing and chat for work and school." },
+    { "package": "zen-browser-bin", "headline": "A calmer way to browse", "text": "Vertical tabs, workspaces and split view, built on Firefox." },
+    { "package": "minecraft-launcher", "headline": "Build, dig, survive", "text": "The official launcher for Minecraft: Java Edition." },
+    { "package": "heroic-games-launcher-bin", "headline": "Epic, GOG and Amazon games", "text": "Install and play them on Linux from one launcher." },
+    { "package": "android-studio", "headline": "Make apps for Android", "text": "Google’s editor, emulator and build tools together." },
+    { "package": "onlyoffice-bin", "headline": "An office suite that feels familiar", "text": "Documents, sheets and slides, close to Microsoft’s formats." },
+    { "package": "rustdesk-bin", "headline": "Your other computer, from here", "text": "Remote control you can also host yourself." },
+    { "package": "localsend-bin", "headline": "Share files across the room", "text": "Sends to phones and computers on the same network, without an account." },
+    { "package": "slack-desktop", "headline": "Work, in channels", "text": "Messages, files and calls with your team." }
+  ],
+  "pages": {
+    "discover": [
+      { "id": "create", "title": "Create", "packages": ["krita", "inkscape", "kdenlive", "darktable", "audacity", "ardour", "musescore", "freecad"] },
+      { "id": "develop", "title": "Develop", "packages": ["code", "gnome-builder", "dbeaver", "meld", "qtcreator", "godot", "ghidra", "wireshark-qt"] },
+      { "id": "play", "title": "Play", "packages": ["steam", "lutris", "prismlauncher", "0ad", "supertuxkart", "luanti", "retroarch"] }
+    ],
+    "create": [
+      { "id": "draw", "title": "Draw and design", "packages": ["krita", "inkscape", "gimp", "blender", "scribus", "freecad"] },
+      { "id": "film", "title": "Film and photo", "packages": ["obs-studio", "kdenlive", "shotcut", "handbrake", "darktable", "rawtherapee"], "aur": ["davinci-resolve"] },
+      { "id": "sound", "title": "Make music", "packages": ["ardour", "audacity", "lmms", "musescore", "mixxx"] }
+    ],
+    "work": [
+      { "id": "office", "title": "Write and plan", "packages": ["libreoffice-fresh", "obsidian", "okular", "evince", "calibre"], "aur": ["onlyoffice-bin", "notion-app-electron"] },
+      { "id": "talk", "title": "Mail and meetings", "packages": ["thunderbird", "signal-desktop", "telegram-desktop", "element-desktop"], "aur": ["zoom", "slack-desktop", "teams-for-linux"] },
+      { "id": "safe", "title": "Passwords and files", "packages": ["keepassxc", "bitwarden", "qbittorrent"], "aur": ["1password", "localsend-bin", "rustdesk-bin"] }
+    ],
+    "play": [
+      { "id": "launchers", "title": "Game launchers", "packages": ["steam", "lutris", "prismlauncher", "retroarch"], "aur": ["heroic-games-launcher-bin"] },
+      { "id": "open", "title": "Open source games", "packages": ["0ad", "supertuxkart", "luanti"] },
+      { "id": "listen", "title": "Watch and listen", "packages": ["vlc", "mpv", "strawberry", "elisa"], "aur": ["spotify"] }
+    ],
+    "develop": [
+      { "id": "editors", "title": "Editors", "packages": ["code", "gnome-builder", "qtcreator", "neovim"], "aur": ["visual-studio-code-bin", "sublime-text-4", "cursor-bin", "jetbrains-toolbox", "android-studio"] },
+      { "id": "tools", "title": "Inspect and compare", "packages": ["meld", "dbeaver", "wireshark-qt", "ghidra"], "aur": ["postman-bin"] }
+    ]
+  },
+  "aur": {
+    "google-chrome": { "name": "Google Chrome", "categories": ["internet"] },
+    "visual-studio-code-bin": { "name": "Visual Studio Code", "categories": ["develop"] },
+    "brave-bin": { "name": "Brave", "categories": ["internet"], "icons": ["brave-browser", "brave-desktop", "brave"] },
+    "spotify": { "name": "Spotify", "categories": ["music"], "icons": ["spotify", "spotify-client"] },
+    "localsend-bin": { "name": "LocalSend", "categories": ["utilities"] },
+    "zen-browser-bin": { "name": "Zen Browser", "categories": ["internet"] },
+    "zoom": { "name": "Zoom", "categories": ["social"], "icons": ["Zoom", "us.zoom.Zoom"] },
+    "slack-desktop": { "name": "Slack", "categories": ["social"], "icons": ["slack"] },
+    "onlyoffice-bin": { "name": "ONLYOFFICE", "categories": ["productivity"], "icons": ["onlyoffice-desktopeditors", "onlyoffice"] },
+    "rustdesk-bin": { "name": "RustDesk", "categories": ["utilities"] },
+    "davinci-resolve": { "name": "DaVinci Resolve", "categories": ["photo-video"] },
+    "notion-app-electron": { "name": "Notion", "categories": ["productivity"], "icons": ["notion", "notion-app"] },
+    "teams-for-linux": { "name": "Teams for Linux", "categories": ["social"] },
+    "1password": { "name": "1Password", "categories": ["security"] },
+    "heroic-games-launcher-bin": { "name": "Heroic Games Launcher", "categories": ["games"], "icons": ["heroic", "com.heroicgameslauncher.hgl"] },
+    "sublime-text-4": { "name": "Sublime Text", "categories": ["develop"], "icons": ["sublime-text", "sublime_text"] },
+    "cursor-bin": { "name": "Cursor", "categories": ["develop"] },
+    "jetbrains-toolbox": { "name": "JetBrains Toolbox", "categories": ["develop"] },
+    "android-studio": { "name": "Android Studio", "categories": ["develop"] },
+    "ventoy-bin": { "name": "Ventoy", "categories": ["utilities"], "icons": ["ventoy", "VentoyGUI"] },
+    "minecraft-launcher": { "name": "Minecraft Launcher", "categories": ["games"] },
+    "postman-bin": { "name": "Postman", "categories": ["develop"] }
+  }
+}

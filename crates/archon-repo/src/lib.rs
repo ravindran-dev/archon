@@ -9,7 +9,7 @@
 //! Reading is read-only and needs no privileges, so this crate is safe to
 //! run on a live system.
 
-mod cache;
+pub mod cache;
 pub mod deb_index;
 mod desc;
 mod local_db;

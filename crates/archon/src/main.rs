@@ -12,11 +12,13 @@ mod build_lock;
 mod color;
 mod commands;
 mod correction;
+mod elevate;
 mod handoff;
 mod pgp;
 mod search;
 mod spinner;
 mod srcinfo;
+mod store;
 mod telemetry;
 mod transaction_state;
 mod tui;
@@ -248,6 +250,11 @@ enum Command {
         #[arg(long)]
         select: bool,
     },
+    /// Backend of the graphical app store: catalogue, plans and background jobs as JSON.
+    Store {
+        #[command(subcommand)]
+        command: store::StoreCommand,
+    },
     /// Install the root-owned receiver required for signed AUR package handoff.
     /// This copies the companion helper to /usr/local/libexec using sudo.
     SetupHelper,
@@ -425,6 +432,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             commands::build::run(&commands::build::parse_dir(&dir), report)
         }
         Command::Search { term, all, select } => commands::search::run(&term, all, select),
+        Command::Store { command } => store::run(command),
         Command::SetupHelper => {
             let executable = std::env::current_exe()?;
             let source = executable

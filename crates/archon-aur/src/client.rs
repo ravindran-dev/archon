@@ -142,6 +142,29 @@ impl AurClient {
             .collect())
     }
 
+    /// Everything the AUR publishes about exact names: votes, maintainer,
+    /// home page. Not cached, so a shop window never shows old numbers.
+    pub fn details(&self, names: &[String]) -> Result<Vec<AurPackage>, AurError> {
+        let mut found = Vec::new();
+        for chunk in names.chunks(INFO_CHUNK) {
+            let params: Vec<(&str, &str)> = chunk.iter().map(|n| ("arg[]", n.as_str())).collect();
+            let resp = read_rpc(
+                self.http
+                    .get(format!("{}/rpc/v5/info", self.base_url))
+                    .query(&params)
+                    .timeout(self.request_timeout()?)
+                    .send()?,
+            )?;
+            if resp.kind == "error" {
+                return Err(AurError::Rpc(
+                    resp.error.unwrap_or_else(|| "unknown error".into()),
+                ));
+            }
+            found.extend(resp.results);
+        }
+        Ok(found)
+    }
+
     /// `GET /rpc/v5/search/{dep_name}?by=provides`. Search results carry
     /// only partial metadata, so this returns names for a follow-up
     /// [`AurClient::info`].

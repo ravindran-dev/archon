@@ -124,6 +124,10 @@ impl NativeTerminal {
         Ok(())
     }
     pub fn drain(&mut self) -> io::Result<()> {
+        self.drain_with(|_| {})
+    }
+    /// Like `drain`, and hands over the bytes as the program printed them.
+    pub fn drain_with(&mut self, mut seen: impl FnMut(&[u8])) -> io::Result<()> {
         let mut buffer = [0; 8192];
         for _ in 0..64 {
             let mut fd = libc::pollfd {
@@ -136,12 +140,18 @@ impl NativeTerminal {
             }
             match self.master.read(&mut buffer) {
                 Ok(0) => break,
-                Ok(n) => self.parser.process(&buffer[..n]),
+                Ok(n) => {
+                    self.parser.process(&buffer[..n]);
+                    seen(&buffer[..n]);
+                }
                 Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
                 Err(e) => return Err(e),
             }
         }
         Ok(())
+    }
+    pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.master.write_all(bytes)
     }
     pub fn input(&mut self, key: KeyEvent) -> io::Result<()> {
         let s = match key.code {
