@@ -1088,30 +1088,31 @@ impl Store {
         )
     }
 
-    /// Dmon has an update window with news, restore points and a battery check.
-    /// Elsewhere the store runs the update itself.
+    /// Safe uninstall for non-pacman Dmon apps & built-in Dmon shell features.
+    /// NEVER touches the core `dmon` CLI binary.
     fn dmon_uninstall(&self, id: &str) -> Result<Value> {
+        const STANDALONE_BINS: &[(&str, &str)] = &[
+            ("dmon:camera", "dmon-camera"),
+            ("dmon:clock", "dmon-clock"),
+            ("dmon:jarvis", "dmon-jarvis"),
+            ("dmon:files", "dmon-files"),
+            ("dmon:ai-usage", "ai-usage-popup"),
+        ];
         let mut disabled = disabled_dmon_apps();
         disabled.insert(id.to_string());
         save_disabled_dmon_apps(&disabled);
         let catalog = self.catalog()?;
-        if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon)
-            && let Some(cmd) = &app.open
-            && let Some(first) = cmd.first()
-        {
-            let bin = Path::new(first);
-            let home_bin = system::home().map(|h| h.join(".local/bin"));
-            if let Some(hb) = home_bin
-                && bin.starts_with(&hb)
-                && bin.is_file()
-                && let Some(fname) = bin.file_name()
-            {
-                let stash = dmon_state_dir().join("removed-bins");
-                let _ = std::fs::create_dir_all(&stash);
-                let _ = std::fs::rename(bin, stash.join(fname));
+        if let Some(home) = system::home() {
+            if let Some((_, bin_name)) = STANDALONE_BINS.iter().find(|(aid, _)| *aid == id) {
+                let bin = home.join(".local/bin").join(bin_name);
+                if bin.is_file() {
+                    let stash = dmon_state_dir().join("removed-bins");
+                    let _ = std::fs::create_dir_all(&stash);
+                    let _ = std::fs::rename(&bin, stash.join(bin_name));
+                }
             }
-            if let Some(desk) = &app.desktop_id
-                && let Some(home) = system::home()
+            if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon)
+                && let Some(desk) = &app.desktop_id
             {
                 let dpath = home.join(".local/share/applications").join(desk);
                 if dpath.is_file() {
@@ -1120,6 +1121,9 @@ impl Store {
                     let _ = std::fs::rename(&dpath, stash.join(desk));
                 }
             }
+            let _ = Command::new("update-desktop-database")
+                .arg(home.join(".local/share/applications"))
+                .status();
         }
         *lock(&self.catalog) = None;
         say(&json!({"event": "packages"}));
@@ -1127,28 +1131,41 @@ impl Store {
     }
 
     fn dmon_install(&self, id: &str) -> Result<Value> {
+        const STANDALONE_BINS: &[(&str, &str)] = &[
+            ("dmon:camera", "dmon-camera"),
+            ("dmon:clock", "dmon-clock"),
+            ("dmon:jarvis", "dmon-jarvis"),
+            ("dmon:files", "dmon-files"),
+            ("dmon:ai-usage", "ai-usage-popup"),
+        ];
         let mut disabled = disabled_dmon_apps();
         disabled.remove(id);
         save_disabled_dmon_apps(&disabled);
         let catalog = self.catalog()?;
-        if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon) {
-            if let Some(home) = system::home() {
-                if let Some(cmd) = &app.open
-                    && let Some(first) = cmd.first()
-                    && let Some(fname) = Path::new(first).file_name()
-                {
-                    let stash = dmon_state_dir().join("removed-bins").join(fname);
-                    if stash.is_file() {
-                        let _ = std::fs::rename(&stash, home.join(".local/bin").join(fname));
-                    }
-                }
-                if let Some(desk) = &app.desktop_id {
-                    let stash = dmon_state_dir().join("removed-desktop").join(desk);
-                    if stash.is_file() {
-                        let _ = std::fs::rename(&stash, home.join(".local/share/applications").join(desk));
+        if let Some(home) = system::home() {
+            if let Some((_, bin_name)) = STANDALONE_BINS.iter().find(|(aid, _)| *aid == id) {
+                let stash = dmon_state_dir().join("removed-bins").join(bin_name);
+                if stash.is_file() {
+                    let dest = home.join(".local/bin").join(bin_name);
+                    let _ = std::fs::rename(&stash, &dest);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755));
                     }
                 }
             }
+            if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon)
+                && let Some(desk) = &app.desktop_id
+            {
+                let stash = dmon_state_dir().join("removed-desktop").join(desk);
+                if stash.is_file() {
+                    let _ = std::fs::rename(&stash, home.join(".local/share/applications").join(desk));
+                }
+            }
+            let _ = Command::new("update-desktop-database")
+                .arg(home.join(".local/share/applications"))
+                .status();
         }
         *lock(&self.catalog) = None;
         say(&json!({"event": "packages"}));
@@ -1230,6 +1247,9 @@ impl Store {
     }
 
     fn open(&self, id: &str) -> Result<Value> {
+        if disabled_dmon_apps().contains(id) {
+            bail!("This app is uninstalled. Install it from Dmon apps first.");
+        }
         let mut app = self.find(id)?;
         let installed = self.installed()?;
         if let Some(entry) = installed

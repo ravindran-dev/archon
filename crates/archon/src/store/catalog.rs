@@ -380,21 +380,33 @@ fn dmon_command(open: &[String]) -> Option<Vec<String>> {
     Some(command)
 }
 
-/// Dmon's own apps: those on this computer, and those a repository offers.
+/// Dmon's own apps: those on this computer, those uninstalled/disabled from Archon,
+/// and those a repository offers.
 pub fn dmon(available: impl Fn(&str) -> bool) -> Vec<App> {
     if find_program("dmon").is_none() {
         return Vec::new();
     }
+    let disabled: std::collections::HashSet<String> = {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")));
+        base.and_then(|b| std::fs::read_to_string(b.join("dmon/disabled-apps.json")).ok())
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    };
     let all: Vec<DmonApp> =
         serde_json::from_str(include_str!("dmon.json")).expect("checked by a test");
     all.into_iter()
         .filter_map(|app| {
+            let full_id = format!("dmon:{}", app.id);
             let open = dmon_command(&app.open);
             let entry = |id: &String| Path::new("/usr/share/applications").join(id).is_file();
             let offered = (!app.package.is_empty() && available(&app.package))
                 || app.desktop.as_ref().is_some_and(entry);
-            (open.is_some() || offered).then(|| App {
-                id: format!("dmon:{}", app.id),
+            let was_disabled = disabled.contains(&full_id);
+            (open.is_some() || offered || was_disabled).then(|| App {
+                id: full_id,
                 name: app.name,
                 summary: app.summary,
                 icon_names: vec![app.icon],
