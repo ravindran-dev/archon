@@ -5,6 +5,7 @@
   { "id": "gaming", "name": "Dmon Gaming Hub", "summary": "Start games and tune how they run", "icon": "dmon-gaming", "category": "games", "open": ["dmon", "gaming"] },
   { "id": "files", "name": "Dmon Files", "summary": "Browse files, drives and shares", "icon": "dmon-files", "category": "utilities", "open": ["dmon-files"] },
   { "id": "plus", "name": "Dmon Plus", "summary": "Connect your phone: files, clipboard and notifications", "icon": "dmon-plus", "category": "utilities", "package": "dmon-plus", "desktop": "org.dmon.Plus.desktop" },
+  { "id": "notes", "name": "Dmon Notes", "summary": "Sticky notes by date and heading with live phone sync", "icon": "org.dmon.Notes", "category": "productivity", "package": "dmon-notes", "desktop": "org.dmon.Notes.desktop", "open": ["dmon-notes"] },
   { "id": "control", "name": "Dmon Control", "summary": "Command hub, settings and power", "icon": "preferences-desktop", "category": "system", "open": ["@popup", "hub"] },
   { "id": "studio", "name": "Dmon Studio", "summary": "Wallpapers and backgrounds", "icon": "preferences-desktop-wallpaper", "category": "graphics", "open": ["@popup", "wallpaper"] },
   { "id": "themes", "name": "Dmon Themes", "summary": "Twelve looks for the whole desktop", "icon": "preferences-desktop-theme", "category": "system", "open": ["@popup", "themes"] },

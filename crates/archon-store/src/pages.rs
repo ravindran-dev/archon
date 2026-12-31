@@ -991,8 +991,18 @@ fn app_page(store: &Rc<Store>, host: &gtk::Box, card: &Card) {
     words.add(&facts);
     top.add(&words);
     let act = vbox(8).middle();
-    act.add(&store.action(card, true));
+    let buttons = hbox(10);
+    buttons.set_halign(if narrow { gtk::Align::Start } else { gtk::Align::End });
+    let can_uninstall =
+        card.installed.as_deref().is_some_and(|v| !v.is_empty()) && !card.package.is_empty();
+    if can_uninstall {
+        let (this, app) = (store.clone(), card.clone());
+        buttons.add(&button("Uninstall", "sec", move || sheets::remove(&this, &app)));
+    }
+    buttons.add(&store.action(card, true));
+    act.add(&buttons);
     let hint = gtk::Label::new(None).class("f3 sm");
+    hint.set_halign(if narrow { gtk::Align::Start } else { gtk::Align::End });
     let app = card.clone();
     store.watch(&hint, move |store, hint| {
         hint.set_text(&hint_for(store, &app))
@@ -1099,14 +1109,6 @@ fn app_page(store: &Rc<Store>, host: &gtk::Box, card: &Card) {
         );
     }
     right.add(&details(card));
-    if card.installed.is_some() && !card.package.is_empty() && card.source != "dmon" {
-        let (this, app) = (store.clone(), card.clone());
-        right.add(
-            &button("Remove…", "sec xs", move || sheets::remove(&this, &app))
-                .start()
-                .top(16),
-        );
-    }
     columns.add(&right);
     host.add(&columns);
 }
