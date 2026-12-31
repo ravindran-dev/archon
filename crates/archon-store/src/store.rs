@@ -974,6 +974,15 @@ impl Store {
     pub fn perform(self: &Rc<Self>, card: &Card) {
         match self.act(card) {
             Act::Install | Act::Retry => {
+                if card.source == "dmon" && card.version.is_none() {
+                    let store = self.clone();
+                    let name = card.name.clone();
+                    self.request("dmon-install", json!({"id": card.id}), move |_| {
+                        store.say(&format!("{name} installed"));
+                        store.refresh();
+                    });
+                    return;
+                }
                 self.go(Page::App(card.id.clone()));
                 sheets::install(self, card);
             }

@@ -993,11 +993,15 @@ fn app_page(store: &Rc<Store>, host: &gtk::Box, card: &Card) {
     let act = vbox(8).middle();
     let buttons = hbox(10);
     buttons.set_halign(if narrow { gtk::Align::Start } else { gtk::Align::End });
-    let can_uninstall =
+    let has_pacman_pkg =
         card.installed.as_deref().is_some_and(|v| !v.is_empty()) && !card.package.is_empty();
-    if can_uninstall {
+    let is_dmon_installed = card.source == "dmon" && card.installed.is_some();
+    if has_pacman_pkg {
         let (this, app) = (store.clone(), card.clone());
         buttons.add(&button("Uninstall", "sec", move || sheets::remove(&this, &app)));
+    } else if is_dmon_installed {
+        let (this, app) = (store.clone(), card.clone());
+        buttons.add(&button("Uninstall", "sec", move || sheets::remove_dmon(&this, &app)));
     }
     buttons.add(&store.action(card, true));
     act.add(&buttons);

@@ -397,6 +397,29 @@ pub fn recipe(store: &Rc<Store>, card: &Card, back: Option<(Vec<String>, bool)>)
     });
 }
 
+pub fn remove_dmon(store: &Rc<Store>, card: &Card) {
+    let sheet = sheet(store, 560, &format!("Uninstall {}", card.name));
+    let below = para("Your files and settings stay. You can reinstall it anytime from Dmon apps.", "f2");
+    sheet.body.add(&head(
+        card,
+        &format!("Uninstall {}?", card.name),
+        below.upcast_ref(),
+    ));
+    sheet.body.show_all();
+    let (this, app) = (store.clone(), card.clone());
+    let go = button("Uninstall", "bad", move || {
+        let store = this.clone();
+        let after = this.clone();
+        let name = app.name.clone();
+        store.request("dmon-uninstall", json!({"id": app.id}), move |_| {
+            after.say(&format!("{name} uninstalled"));
+            after.refresh();
+        });
+        closing(&this)();
+    });
+    fill_foot(&sheet.foot, &[button("Cancel", "sec", closing(store)), go]);
+}
+
 pub fn remove(store: &Rc<Store>, card: &Card) {
     let sheet = sheet(store, 600, &format!("Remove {}", card.name));
     let below = para("Your files and settings stay.", "f2");

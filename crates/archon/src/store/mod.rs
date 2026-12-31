@@ -300,6 +300,8 @@ impl Store {
             "update_system" => self.update_system()?,
             "setup" => self.queue(jobs::Kind::Setup, "AUR setup", vec![], vec![])?,
             "open" => self.open(&params::<Id>(value)?.id)?,
+            "dmon-uninstall" => self.dmon_uninstall(&params::<Id>(value)?.id)?,
+            "dmon-install" => self.dmon_install(&params::<Id>(value)?.id)?,
             "jobs" => json!({"jobs": jobs::list(&self.jobs)}),
             "log" => json!({"text": jobs::log(&self.jobs, &params::<Id>(value)?.id)?}),
             "cancel" => {
@@ -436,9 +438,12 @@ impl Store {
         if let Some(entry) = own.and_then(|i| main_entry(&app, i)) {
             app.adopt(entry);
         }
-        let there = own.is_some()
-            || (app.source == Source::Dmon && app.open.is_some())
-            || app.source == Source::Local;
+        let disabled = disabled_dmon_apps();
+        let is_disabled = app.source == Source::Dmon && disabled.contains(&app.id);
+        let there = !is_disabled
+            && (own.is_some()
+                || (app.source == Source::Dmon && app.open.is_some())
+                || app.source == Source::Local);
         let (version, repo) = catalog
             .versions
             .get(&app.package)
@@ -1085,6 +1090,71 @@ impl Store {
 
     /// Dmon has an update window with news, restore points and a battery check.
     /// Elsewhere the store runs the update itself.
+    fn dmon_uninstall(&self, id: &str) -> Result<Value> {
+        let mut disabled = disabled_dmon_apps();
+        disabled.insert(id.to_string());
+        save_disabled_dmon_apps(&disabled);
+        let catalog = self.catalog()?;
+        if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon)
+            && let Some(cmd) = &app.open
+            && let Some(first) = cmd.first()
+        {
+            let bin = Path::new(first);
+            let home_bin = system::home().map(|h| h.join(".local/bin"));
+            if let Some(hb) = home_bin
+                && bin.starts_with(&hb)
+                && bin.is_file()
+                && let Some(fname) = bin.file_name()
+            {
+                let stash = dmon_state_dir().join("removed-bins");
+                let _ = std::fs::create_dir_all(&stash);
+                let _ = std::fs::rename(bin, stash.join(fname));
+            }
+            if let Some(desk) = &app.desktop_id
+                && let Some(home) = system::home()
+            {
+                let dpath = home.join(".local/share/applications").join(desk);
+                if dpath.is_file() {
+                    let stash = dmon_state_dir().join("removed-desktop");
+                    let _ = std::fs::create_dir_all(&stash);
+                    let _ = std::fs::rename(&dpath, stash.join(desk));
+                }
+            }
+        }
+        *lock(&self.catalog) = None;
+        say(&json!({"event": "packages"}));
+        Ok(json!({"removed": id}))
+    }
+
+    fn dmon_install(&self, id: &str) -> Result<Value> {
+        let mut disabled = disabled_dmon_apps();
+        disabled.remove(id);
+        save_disabled_dmon_apps(&disabled);
+        let catalog = self.catalog()?;
+        if let Some(app) = catalog.apps.iter().find(|a| a.id == id && a.source == Source::Dmon) {
+            if let Some(home) = system::home() {
+                if let Some(cmd) = &app.open
+                    && let Some(first) = cmd.first()
+                    && let Some(fname) = Path::new(first).file_name()
+                {
+                    let stash = dmon_state_dir().join("removed-bins").join(fname);
+                    if stash.is_file() {
+                        let _ = std::fs::rename(&stash, home.join(".local/bin").join(fname));
+                    }
+                }
+                if let Some(desk) = &app.desktop_id {
+                    let stash = dmon_state_dir().join("removed-desktop").join(desk);
+                    if stash.is_file() {
+                        let _ = std::fs::rename(&stash, home.join(".local/share/applications").join(desk));
+                    }
+                }
+            }
+        }
+        *lock(&self.catalog) = None;
+        say(&json!({"event": "packages"}));
+        Ok(json!({"installed": id}))
+    }
+
     fn update_system(&self) -> Result<Value> {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -1345,6 +1415,31 @@ fn build(
         by_package,
         official,
         versions,
+    }
+}
+
+fn dmon_state_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| system::home().map(|h| h.join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    base.join("dmon")
+}
+
+fn disabled_dmon_apps() -> HashSet<String> {
+    let path = dmon_state_dir().join("disabled-apps.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<HashSet<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_disabled_dmon_apps(set: &HashSet<String>) {
+    let dir = dmon_state_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string_pretty(set) {
+        let _ = write_whole(&dir.join("disabled-apps.json"), json.as_bytes());
     }
 }
 
