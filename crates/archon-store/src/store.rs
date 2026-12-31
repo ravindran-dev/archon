@@ -955,6 +955,9 @@ impl Store {
                 Act::Nothing
             };
         }
+        if card.source == "dmon" {
+            return Act::Install;
+        }
         if card.package.is_empty() {
             return Act::Nothing;
         }
