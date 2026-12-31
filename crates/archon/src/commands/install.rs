@@ -259,6 +259,57 @@ pub enum Mode {
 }
 
 pub fn run(packages: &[String], mode: Mode, yes: bool, report: bool, refresh: bool) -> Result<()> {
+    let mut bundles = Vec::new();
+    let mut remaining = Vec::new();
+    for pkg in packages {
+        if let Some(short) = crate::store::bundle_short_id(pkg) {
+            if !bundles.contains(&short) {
+                bundles.push(short);
+            }
+        } else {
+            remaining.push(pkg.clone());
+        }
+    }
+    if !bundles.is_empty() {
+        let infos: Vec<_> = bundles
+            .iter()
+            .filter_map(|s| crate::store::bundle_summary(s))
+            .collect();
+        println!("{} {}", color::cyan("╭─"), color::bold("Dmon application plan"));
+        println!("{}  {} app(s) from Archon bundles", color::cyan("│"), infos.len());
+        println!("{}", color::cyan("│"));
+        let width = infos.iter().map(|i| i.name.len()).max().unwrap_or(0);
+        for info in &infos {
+            let state = if crate::store::is_bundle_installed(&info.short_id) {
+                "reinstall"
+            } else {
+                "install"
+            };
+            println!(
+                "{}    {:<width$}  {}  {}",
+                color::cyan("│"),
+                info.name,
+                color::dim(&info.version),
+                color::green(state),
+                width = width
+            );
+        }
+        println!("{}", color::cyan("╰─"));
+        if mode == Mode::Install {
+            if !yes && !ui::confirm("\nProceed with installation?")? {
+                println!("aborted — nothing was changed.");
+                return Ok(());
+            }
+            for info in &infos {
+                crate::store::install_bundle(&info.short_id)?;
+                println!("{} {} {}", color::green("✓"), color::bold(&info.name), color::dim("installed"));
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    let packages = &remaining;
     let canonical;
     let packages =
         if Distro::detect().is_arch() && packages.iter().any(|p| p == "google-chrome-bin") {

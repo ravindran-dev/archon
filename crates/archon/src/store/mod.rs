@@ -1115,35 +1115,13 @@ impl Store {
     /// for built-in Dmon shell features. NEVER touches the core `dmon` CLI binary or user data.
     fn dmon_uninstall(&self, id: &str) -> Result<Value> {
         let short = id.strip_prefix("dmon:").unwrap_or(id);
-        let mut disabled = disabled_dmon_apps();
-        if let Some(bundle) = catalog::bundle_dir(short) {
-            let home = system::home().context("HOME is not set")?;
-            let files = bundle_files(&bundle);
-            for name in files.binaries {
-                if name == "dmon" {
-                    continue;
-                }
-                let path = home.join(".local/bin").join(&name);
-                if path.exists() || path.is_symlink() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            for name in files.desktops {
-                let path = home.join(".local/share/applications").join(&name);
-                if path.exists() || path.is_symlink() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            for rel in files.icons {
-                let path = home.join(".local/share/icons").join(&rel);
-                if path.exists() || path.is_symlink() {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-            refresh_desktop_caches(&home);
+        if catalog::bundle_dir(short).is_some() {
+            uninstall_bundle(short)?;
+        } else {
+            let mut disabled = disabled_dmon_apps();
+            disabled.insert(id.to_string());
+            save_disabled_dmon_apps(&disabled);
         }
-        disabled.insert(id.to_string());
-        save_disabled_dmon_apps(&disabled);
         *lock(&self.catalog) = None;
         say(&json!({"event": "packages"}));
         Ok(json!({"removed": id}))
@@ -1153,64 +1131,13 @@ impl Store {
     /// for built-in Dmon shell features.
     fn dmon_install(&self, id: &str) -> Result<Value> {
         let short = id.strip_prefix("dmon:").unwrap_or(id);
-        if let Some(bundle) = catalog::bundle_dir(short) {
-            let home = system::home().context("HOME is not set")?;
-            let files = bundle_files(&bundle);
-            let bin_dir = home.join(".local/bin");
-            std::fs::create_dir_all(&bin_dir)?;
-            for name in files.binaries {
-                if name == "dmon" {
-                    continue;
-                }
-                let src = bundle.join("bin").join(&name);
-                if src.is_file() {
-                    let dest = bin_dir.join(&name);
-                    std::fs::copy(&src, &dest)
-                        .with_context(|| format!("failed to install {name}"))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
-                    }
-                }
-            }
-            let apps_dir = home.join(".local/share/applications");
-            std::fs::create_dir_all(&apps_dir)?;
-            for name in files.desktops {
-                let src = bundle.join("share/applications").join(&name);
-                if src.is_file() {
-                    let dest = apps_dir.join(&name);
-                    std::fs::copy(&src, &dest)
-                        .with_context(|| format!("failed to install {name}"))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
-                    }
-                }
-            }
-            let icons_root = home.join(".local/share/icons");
-            for rel in files.icons {
-                let src = bundle.join("share/icons").join(&rel);
-                if src.is_file() {
-                    let dest = icons_root.join(&rel);
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::copy(&src, &dest)
-                        .with_context(|| format!("failed to install icon {rel}"))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
-                    }
-                }
-            }
-            refresh_desktop_caches(&home);
+        if catalog::bundle_dir(short).is_some() {
+            install_bundle(short)?;
+        } else {
+            let mut disabled = disabled_dmon_apps();
+            disabled.remove(id);
+            save_disabled_dmon_apps(&disabled);
         }
-        let mut disabled = disabled_dmon_apps();
-        disabled.remove(id);
-        save_disabled_dmon_apps(&disabled);
         *lock(&self.catalog) = None;
         say(&json!({"event": "packages"}));
         Ok(json!({"installed": id}))
@@ -1510,6 +1437,8 @@ fn save_disabled_dmon_apps(set: &HashSet<String>) {
 #[derive(Default, Deserialize)]
 struct BundleManifest {
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     version: String,
     #[serde(default)]
     binaries: Vec<String>,
@@ -1517,6 +1446,150 @@ struct BundleManifest {
     desktop: Option<String>,
     #[serde(default)]
     icons: Vec<String>,
+}
+
+pub(crate) struct BundleSummary {
+    pub short_id: String,
+    pub name: String,
+    pub version: String,
+}
+
+/// Maps `dmon-notes`, `dmon:notes`, or `notes` to `"notes"` if a matching `.application` bundle exists.
+pub(crate) fn bundle_short_id(name: &str) -> Option<String> {
+    let short = name
+        .strip_prefix("dmon:")
+        .or_else(|| name.strip_prefix("dmon-"))
+        .unwrap_or(name);
+    catalog::bundle_dir(short).map(|_| short.to_string())
+}
+
+pub(crate) fn bundle_summary(short: &str) -> Option<BundleSummary> {
+    let dir = catalog::bundle_dir(short)?;
+    let manifest = read_bundle_manifest(&dir).unwrap_or_default();
+    Some(BundleSummary {
+        short_id: short.to_string(),
+        name: if manifest.name.is_empty() {
+            format!("dmon-{short}")
+        } else {
+            manifest.name
+        },
+        version: if manifest.version.is_empty() {
+            "0.1.0".into()
+        } else {
+            manifest.version
+        },
+    })
+}
+
+pub(crate) fn is_bundle_installed(short: &str) -> bool {
+    let id = format!("dmon:{short}");
+    if disabled_dmon_apps().contains(&id) {
+        return false;
+    }
+    let Some(bundle) = catalog::bundle_dir(short) else {
+        return false;
+    };
+    let Some(home) = system::home() else {
+        return false;
+    };
+    let files = bundle_files(&bundle);
+    !files.binaries.is_empty()
+        && files
+            .binaries
+            .iter()
+            .all(|b| home.join(".local/bin").join(b).is_file())
+}
+
+pub(crate) fn install_bundle(short: &str) -> Result<BundleSummary> {
+    let bundle = catalog::bundle_dir(short)
+        .with_context(|| format!("Dmon application bundle not found for {short}"))?;
+    let home = system::home().context("HOME is not set")?;
+    let files = bundle_files(&bundle);
+    let bin_dir = home.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    for name in &files.binaries {
+        if name == "dmon" {
+            continue;
+        }
+        let src = bundle.join("bin").join(name);
+        if src.is_file() {
+            let dest = bin_dir.join(name);
+            std::fs::copy(&src, &dest).with_context(|| format!("failed to install {name}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    let apps_dir = home.join(".local/share/applications");
+    std::fs::create_dir_all(&apps_dir)?;
+    for name in &files.desktops {
+        let src = bundle.join("share/applications").join(name);
+        if src.is_file() {
+            let dest = apps_dir.join(name);
+            std::fs::copy(&src, &dest).with_context(|| format!("failed to install {name}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
+            }
+        }
+    }
+    let icons_root = home.join(".local/share/icons");
+    for rel in &files.icons {
+        let src = bundle.join("share/icons").join(rel);
+        if src.is_file() {
+            let dest = icons_root.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(&src, &dest).with_context(|| format!("failed to install icon {rel}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o644))?;
+            }
+        }
+    }
+    refresh_desktop_caches(&home);
+    let mut disabled = disabled_dmon_apps();
+    disabled.remove(&format!("dmon:{short}"));
+    save_disabled_dmon_apps(&disabled);
+    bundle_summary(short).context("bundle summary missing")
+}
+
+pub(crate) fn uninstall_bundle(short: &str) -> Result<BundleSummary> {
+    let bundle = catalog::bundle_dir(short)
+        .with_context(|| format!("Dmon application bundle not found for {short}"))?;
+    let home = system::home().context("HOME is not set")?;
+    let files = bundle_files(&bundle);
+    for name in &files.binaries {
+        if name == "dmon" {
+            continue;
+        }
+        let path = home.join(".local/bin").join(name);
+        if path.exists() || path.is_symlink() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    for name in &files.desktops {
+        let path = home.join(".local/share/applications").join(name);
+        if path.exists() || path.is_symlink() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    for rel in &files.icons {
+        let path = home.join(".local/share/icons").join(rel);
+        if path.exists() || path.is_symlink() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    refresh_desktop_caches(&home);
+    let mut disabled = disabled_dmon_apps();
+    disabled.insert(format!("dmon:{short}"));
+    save_disabled_dmon_apps(&disabled);
+    bundle_summary(short).context("bundle summary missing")
 }
 
 struct BundleFiles {

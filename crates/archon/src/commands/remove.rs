@@ -54,6 +54,64 @@ fn run_foreign_distro(
 }
 
 pub fn run(packages: &[String], dry_run: bool, yes: bool) -> Result<()> {
+    let mut bundles = Vec::new();
+    let mut remaining = Vec::new();
+    for pkg in packages {
+        if let Some(short) = crate::store::bundle_short_id(pkg) {
+            if !bundles.contains(&short) {
+                bundles.push(short);
+            }
+        } else {
+            remaining.push(pkg.clone());
+        }
+    }
+    if !bundles.is_empty() {
+        let mut missing = Vec::new();
+        let mut infos = Vec::new();
+        for short in &bundles {
+            if !crate::store::is_bundle_installed(short) {
+                missing.push(format!("dmon-{short}"));
+            } else if let Some(info) = crate::store::bundle_summary(short) {
+                infos.push(info);
+            }
+        }
+        if !missing.is_empty() {
+            bail!("not installed, nothing to remove: {}", missing.join(", "));
+        }
+        println!("{} {}", color::cyan("╭─"), color::bold("Remove plan"));
+        println!("{}  {} Dmon app(s)", color::cyan("│"), infos.len());
+        println!("{}", color::cyan("│"));
+        let width = infos.iter().map(|i| i.name.len()).max().unwrap_or(0);
+        for info in &infos {
+            println!(
+                "{}    {:<width$}  {}",
+                color::cyan("│"),
+                info.name,
+                color::dim(&info.version),
+                width = width
+            );
+        }
+        println!(
+            "{}  {}",
+            color::cyan("│"),
+            color::yellow("Removes installed binary, desktop entry, and icons (keeps user data).")
+        );
+        println!("{}", color::cyan("╰─"));
+        if !dry_run {
+            if !yes && !ui::confirm("\nProceed with removal?")? {
+                println!("aborted — nothing was changed.");
+                return Ok(());
+            }
+            for info in &infos {
+                crate::store::uninstall_bundle(&info.short_id)?;
+                println!("{} {} {}", color::green("✓"), color::bold(&info.name), color::dim("removed"));
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    let packages = &remaining;
     install::validate_package_names(packages)?;
     let distro = Distro::detect();
     if !distro.is_arch() {
