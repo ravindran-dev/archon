@@ -324,21 +324,12 @@ pub fn tile(card: &Card, size: i32) -> gtk::DrawingArea {
     area.set_size_request(size, size);
     area.set_valign(gtk::Align::Center);
     area.set_halign(gtk::Align::Center);
-    let image: Rc<RefCell<Option<Pixbuf>>> = Rc::default();
-    let inner = (f64::from(size) * 0.7).round() as i32;
-    let file = icon_file(card, inner);
+    let image: Rc<RefCell<Option<(i32, Pixbuf)>>> = Rc::default();
+    let inner = (f64::from(size) * 0.72).round() as i32;
+    // Always request a high-res source (SVG or >=128px PNG) so GTK never picks a tiny 32px mip.
+    let file = icon_file(card, (inner * 4).max(128));
     let lettered = Rc::new(Cell::new(file.is_none()));
-    if let Some(file) = file {
-        let (weak, image, lettered) = (area.downgrade(), image.clone(), lettered.clone());
-        let pixels = inner * area.scale_factor();
-        decode(file, pixels, pixels, false, move |pixbuf| {
-            lettered.set(pixbuf.is_none());
-            image.replace(pixbuf);
-            if let Some(area) = weak.upgrade() {
-                area.queue_draw();
-            }
-        });
-    }
+    let requested_scale = Rc::new(Cell::new(0i32));
     let letter = card
         .name
         .chars()
@@ -348,6 +339,21 @@ pub fn tile(card: &Card, size: i32) -> gtk::DrawingArea {
         .to_string();
     let corner = card.name.chars().map(|c| c as u32).sum::<u32>() % 4;
     area.connect_draw(move |area, cr| {
+        let scale = area.scale_factor().max(1);
+        if let Some(ref path) = file
+            && requested_scale.get() != scale
+        {
+            requested_scale.set(scale);
+            let (weak, image, lettered) = (area.downgrade(), image.clone(), lettered.clone());
+            let pixels = inner * scale;
+            decode(path.clone(), pixels, pixels, false, move |pixbuf| {
+                lettered.set(pixbuf.is_none());
+                image.replace(pixbuf.map(|p| (scale, p)));
+                if let Some(area) = weak.upgrade() {
+                    area.queue_draw();
+                }
+            });
+        }
         let s = f64::from(size);
         rounded(cr, 0.5, 0.5, s - 1.0, s - 1.0, [s * 0.25; 4]);
         set(cr, colour(area, "elevated"));
@@ -356,15 +362,12 @@ pub fn tile(card: &Card, size: i32) -> gtk::DrawingArea {
         cr.set_line_width(1.0);
         let _ = cr.stroke_preserve();
         cr.clip();
-        if let Some(image) = image.borrow().as_ref() {
-            let scale = f64::from(area.scale_factor());
-            let (w, h) = (
-                f64::from(image.width()) / scale,
-                f64::from(image.height()) / scale,
-            );
-            cr.translate((s - w) / 2.0, (s - h) / 2.0);
-            cr.scale(1.0 / scale, 1.0 / scale);
-            cr.set_source_pixbuf(image, 0.0, 0.0);
+        if let Some((img_scale, pix)) = image.borrow().as_ref() {
+            let fscale = f64::from(*img_scale);
+            let dx = ((s * fscale - f64::from(pix.width())) / 2.0).round();
+            let dy = ((s * fscale - f64::from(pix.height())) / 2.0).round();
+            cr.scale(1.0 / fscale, 1.0 / fscale);
+            cr.set_source_pixbuf(pix, dx, dy);
             let _ = cr.paint();
         } else if lettered.get() {
             let (left, top) = (corner >= 2, corner == 0 || corner == 3);
