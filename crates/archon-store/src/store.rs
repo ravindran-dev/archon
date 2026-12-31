@@ -977,7 +977,7 @@ impl Store {
     pub fn perform(self: &Rc<Self>, card: &Card) {
         match self.act(card) {
             Act::Install | Act::Retry => {
-                if card.source == "dmon" && card.version.is_none() {
+                if card.source == "dmon" && (card.package.is_empty() || card.version.is_none()) {
                     let store = self.clone();
                     let name = card.name.clone();
                     self.request("dmon-install", json!({"id": card.id}), move |_| {

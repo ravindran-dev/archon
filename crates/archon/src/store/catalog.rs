@@ -380,8 +380,25 @@ fn dmon_command(open: &[String]) -> Option<Vec<String>> {
     Some(command)
 }
 
-/// Dmon's own apps: those on this computer, those uninstalled/disabled from Archon,
-/// and those a repository offers.
+/// Location of a local `.application` bundle for a Dmon app (e.g. `~/dmon-apps-repo/notes.application`).
+pub fn bundle_dir(short_id: &str) -> Option<PathBuf> {
+    if short_id.is_empty()
+        || short_id.contains('/')
+        || short_id.contains('\\')
+        || short_id.contains("..")
+    {
+        return None;
+    }
+    let repo = std::env::var_os("DMON_APPS_REPO")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| system::home().map(|h| h.join("dmon-apps-repo")))?;
+    let dir = repo.join(format!("{short_id}.application"));
+    dir.is_dir().then_some(dir)
+}
+
+/// Dmon's own apps: those on this computer, those backed by a `.application` bundle,
+/// those uninstalled/disabled from Archon, and those a repository offers.
 pub fn dmon(available: impl Fn(&str) -> bool) -> Vec<App> {
     if find_program("dmon").is_none() {
         return Vec::new();
@@ -405,7 +422,8 @@ pub fn dmon(available: impl Fn(&str) -> bool) -> Vec<App> {
             let offered = (!app.package.is_empty() && available(&app.package))
                 || app.desktop.as_ref().is_some_and(entry);
             let was_disabled = disabled.contains(&full_id);
-            (open.is_some() || offered || was_disabled).then(|| App {
+            let has_bundle = bundle_dir(&app.id).is_some();
+            (open.is_some() || offered || was_disabled || has_bundle).then(|| App {
                 id: full_id,
                 name: app.name,
                 summary: app.summary,
